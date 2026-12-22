@@ -1,0 +1,14 @@
+/build/
+/run/
+/save*/
+/rep/
+/port64/th04.ico
+__pycache__/
+*.exe
+*.dll
+*.hdi
+*.bmp
+*.bin
+*.rep
+*.th04rpl
+PATCH04.DAT
