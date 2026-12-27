@@ -81,14 +81,11 @@ void State::change_option(int direction) {
         break;
     case OptionChoice::more_info: visual_.more_info=!visual_.more_info;break;
     case OptionChoice::hitboxes:
-        visual_.hitboxes=Hitboxes((unsigned(visual_.hitboxes)+(direction>0 ? 1 : 2))%3);break;
-    case OptionChoice::show_graze: visual_.show_graze=!visual_.show_graze;break;
-    case OptionChoice::stage_intro: visual_.show_stage_intro=!visual_.show_stage_intro;break;
-    case OptionChoice::vsync: visual_.vsync=!visual_.vsync;break;
-#ifdef _WIN32
-    case OptionChoice::smooth_motion: visual_.smooth_motion=!visual_.smooth_motion;break;
-#endif
-    case OptionChoice::input_mode: visual_.enhanced_input=!visual_.enhanced_input;break;
+        if(visual_.hitboxes==Hitboxes::all)
+            visual_.hitboxes=direction>0 ? Hitboxes::off : Hitboxes::focus;
+        else
+            visual_.hitboxes=visual_.hitboxes==Hitboxes::off ? Hitboxes::focus : Hitboxes::off;
+        break;
     case OptionChoice::display:
         visual_.display=Display((unsigned(visual_.display)+(direction>0 ? 1 : 2))%3);break;
     case OptionChoice::reset:
@@ -151,7 +148,10 @@ Result State::handle(Input input) {
     switch (OptionChoice(selection_)) {
     case OptionChoice::reset:
         options_ = Options{};
-        visual_ = VisualOptions{};
+        // Reset only the settings exposed in the menu.
+        visual_.more_info = VisualOptions{}.more_info;
+        visual_.hitboxes = VisualOptions{}.hitboxes;
+        visual_.display = VisualOptions{}.display;
         break;
     case OptionChoice::quit:
         return_to_main();

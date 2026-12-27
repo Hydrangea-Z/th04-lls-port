@@ -110,7 +110,7 @@ constexpr int label_height = 16;
 constexpr int cursor_width = 32;
 constexpr int menu_top = 216;
 constexpr int command_height = 20;
-constexpr int option_height = 15;
+constexpr int option_height = 16;
 constexpr int command_left = (640 - label_width) / 2;
 constexpr int cursor_left = command_left - cursor_width / 2;
 constexpr int cursor_right = command_left + label_width - cursor_width / 2;
@@ -653,41 +653,18 @@ Frame render_options(
             break;
         case menu::OptionChoice::more_info:
         case menu::OptionChoice::hitboxes:
-        case menu::OptionChoice::show_graze:
-        case menu::OptionChoice::display:
-        case menu::OptionChoice::stage_intro:
-        case menu::OptionChoice::vsync:
-#ifdef _WIN32
-        case menu::OptionChoice::smooth_motion:
-#endif
-        {
+        case menu::OptionChoice::display: {
             const auto row=menu::OptionChoice(choice);
             const char* names[]{"Off","On Focus","All"};
             const char* modes[]{"Windowed","Borderless","Exclusive"};
             const auto& v=state.visual();
-#ifdef _WIN32
-            const bool smooth=row==menu::OptionChoice::smooth_motion;
-#else
-            constexpr bool smooth=false;
-#endif
-            const auto label=smooth ? "Smooth Motion" : row==menu::OptionChoice::more_info ? "More Info" : row==menu::OptionChoice::hitboxes ? "Hitboxes" :
-                row==menu::OptionChoice::show_graze ? "Show Graze" : row==menu::OptionChoice::stage_intro ? "Stage Intro" :
-                row==menu::OptionChoice::vsync ? "VSync" : "Display Mode";
-            const auto value=smooth ? (v.smooth_motion ? "On" : "Off") : row==menu::OptionChoice::more_info ? (v.more_info ? "On" : "Off") :
-                row==menu::OptionChoice::show_graze ? (v.show_graze ? "On" : "Off") :
-                row==menu::OptionChoice::stage_intro ? (v.show_stage_intro ? "On" : "Off") :
-                row==menu::OptionChoice::vsync ? (v.vsync ? "On" : "Off") :
+            const auto label=row==menu::OptionChoice::more_info ? "More Info" :
+                row==menu::OptionChoice::hitboxes ? "Hitboxes" : "Display Mode";
+            const auto value=row==menu::OptionChoice::more_info ? (v.more_info ? "On" : "Off") :
                 row==menu::OptionChoice::hitboxes ? names[unsigned(v.hitboxes)] : modes[unsigned(v.display)];
-            if(smooth)menu_text(frame,background,font,option_left+label_width/2,top,label,color,true);
-            else option_text(frame,background,labels,option_left+label_width/2,top,label,color);
+            option_text(frame,background,labels,option_left+label_width/2,top,label,color);
             if(std::string_view(value)=="Off")put_monochrome(frame,background,labels,18,option_value_left,top,color);
             else option_text(frame,background,labels,option_value_left+label_width/2,top,value,color);
-            break;
-        }
-        case menu::OptionChoice::input_mode: {
-            const auto value=state.visual().enhanced_input ? "Enhanced" : "Original";
-            menu_text(frame,background,font,option_left+label_width/2,top,"Input Mode",color,true);
-            menu_text(frame,background,font,option_value_left+label_width/2,top,value,color,true);
             break;
         }
         case menu::OptionChoice::reset:
@@ -1107,9 +1084,106 @@ struct RenderMotion {
     }
 };
 
+struct FocusIndicator {
+    static constexpr unsigned fade_frames=6;
+    // 338 logic frames are approximately six seconds.
+    static constexpr unsigned rotation_frames=338;
+    unsigned release_frame=fade_frames;
+    unsigned rotation_frame=0;
+
+    void update(bool focused) {
+        if(focused)
+            release_frame=0;
+        else if(release_frame<fade_frames)
+            ++release_frame;
+        if(release_frame==fade_frames)
+            rotation_frame=0;
+        else
+            rotation_frame=(rotation_frame+1)%rotation_frames;
+    }
+    unsigned halo_opacity() const {
+        constexpr unsigned opacity[]{100,83,67,50,33,17,0};
+        return opacity[release_frame];
+    }
+    unsigned marker_opacity() const {
+        constexpr unsigned opacity[]{100,100,100,90,66,33,0};
+        return opacity[release_frame];
+    }
+};
+
+void blend_focus_pixel(Frame& frame,int x,int y,std::uint32_t color,unsigned opacity) {
+    if(x<32 || x>=416 || y<16 || y>=384 || !opacity)return;
+    auto& destination=frame.pixels[y*640+x];
+    if(opacity==100) {
+        destination=color;
+        return;
+    }
+    const auto blend=[&](unsigned shift) {
+        const unsigned bg=(destination>>shift)&255u,fg=(color>>shift)&255u;
+        return (bg*(100-opacity)+fg*opacity+50)/100;
+    };
+    destination=0xff000000u|(blend(16)<<16)|(blend(8)<<8)|blend(0);
+}
+
+void draw_focus_halo(Frame& frame,int center_x,int center_y,const FocusIndicator& focus) {
+    constexpr int radius=31,diameter=2*radius+1;
+    std::array<std::uint8_t,diameter*diameter> mask{};
+    const auto plot=[&](int x,int y,unsigned intensity) {
+        if(std::abs(x)>radius || std::abs(y)>radius)return;
+        auto& at=mask[(y+radius)*diameter+x+radius];
+        at=std::max(at,static_cast<std::uint8_t>(intensity));
+    };
+    constexpr double eighth_turn=0.7853981633974483;
+    for(unsigned ray=0;ray<8;++ray) {
+        const double angle=eighth_turn*(ray+8.0*focus.rotation_frame/FocusIndicator::rotation_frames)-0.12;
+        const double c=std::cos(angle),s=std::sin(angle);
+        const auto line=[&](int a,int b,int z,int w,unsigned intensity) {
+            const int steps=std::max(std::abs(z-a),std::abs(w-b));
+            for(int step=0;step<=steps;++step) {
+                const double u=steps ? double(step)/steps : 0;
+                const double r=a+(z-a)*u,t=b+(w-b)*u;
+                const int x=int(std::lround(c*r-s*t)),y=int(std::lround(s*r+c*t));
+                plot(x,y,intensity);
+                for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i)
+                    if(i || j)plot(x+i,y+j,intensity/5);
+            }
+        };
+        line(14,-5,15,0,15);line(15,0,14,5,15);
+        if(ray%2==0) {
+            line(14,0,29,0,26);
+            line(20,0,24,1,35);line(24,1,28,0,35);
+            line(20,0,24,-1,35);line(24,-1,28,0,35);
+            line(23,0,26,0,66);
+        } else {
+            line(15,0,24,0,16);
+            line(18,-3,24,3,49);line(18,3,24,-3,49);
+            line(21,0,21,0,63);
+        }
+    }
+    const unsigned opacity=focus.halo_opacity();
+    for(int y=-radius;y<=radius;++y)for(int x=-radius;x<=radius;++x) {
+        const unsigned intensity=mask[(y+radius)*diameter+x+radius];
+        const auto color=intensity>=35 ? 0xffffe1dbu : 0xffff8fa7u;
+        blend_focus_pixel(frame,center_x+x,center_y+y,color,(intensity*opacity+50)/100);
+    }
+}
+
+void draw_focus_marker(Frame& frame,int x,int y,unsigned opacity,bool center_dot) {
+    for(int dy=-3;dy<=3;++dy)for(int dx=-3;dx<=3;++dx) {
+        const int distance=dx*dx+dy*dy;
+        if(distance>13)continue;
+        const auto color=distance==0 && center_dot ? 0xff0041ebu :
+            distance<=5 ? 0xffffffffu :
+            distance==8 ? 0xff62df8eu :
+            distance==13 ? 0xff125730u : 0xff1caa56u;
+        blend_focus_pixel(frame,x+dx,y+dy,color,distance==13 ? opacity*45/100 : opacity);
+    }
+}
+
 Frame render_main(const MainSprites& sprites, const gameplay::State& state,
                   application::Playchar playchar,std::optional<int> displayed_tone={},const Bytes* retained_background=nullptr,
-                  bool show_graze=false,const RenderMotion* motion_history=nullptr,double progress=1) {
+                  bool show_graze=false,const RenderMotion* motion_history=nullptr,double progress=1,
+                  const FocusIndicator* focus=nullptr) {
     Frame frame{640, 400, std::vector<std::uint32_t>(640 * 400, 0xff000000u)};
     const bool npc_active=state.reimu_active() || state.marisa_active();
     PiImage palette=sprites.palette;
@@ -1507,6 +1581,11 @@ Frame render_main(const MainSprites& sprites, const gameplay::State& state,
                 const int visible=(y+400-int(display_line))%400;
                 put_indexed_pixel(frame,palette,x,visible,0,0,color);
             });
+    // Draw the halo in RGB before bullets, which keep their original colors and silhouettes.
+    if(focus && focus->halo_opacity()) {
+        const auto p=state.player().position().current;
+        draw_focus_halo(frame,32+pixels(p.x),16+pixels(p.y),*focus);
+    }
     // Original foreground order puts enemy bullets after player and items.
     const auto& bullets=state.bullets().snapshot();
     const bool normal_pellets=!state.bullet_render_clear() && !state.bullet_render_zap();
@@ -3041,7 +3120,8 @@ public:
                 practice_character_=result.playchar;practice_shot_=result.shot_type;
                 // Practice is independent of Story clear flags. Story's Extra
                 // title/shot selection still uses the normal unlock rules.
-                practice_menu_=practice::State(true,menu_.options(),unsigned(result.playchar));
+                practice_menu_=practice::State(true,menu_.options(),unsigned(result.playchar),
+                    menu_.visual().practice_advanced);
                 restore_practice_preferences();
                 practice_message_.clear();screen_=Screen::practice_setup;
             } else if (result.kind == selection::ResultKind::chosen) {
@@ -3503,8 +3583,13 @@ private:
     }
     void update_main(std::uint16_t held,bool shift,th04::portable::motion::Subpixel delta) {
         main_->capture_contacts(menu_.visual().hitboxes==menu::Hitboxes::all && !application_.resident().demo_number);
+        const auto before=main_->frames();
         if(sampled_main())main_->update(input_latch_.snapshot(),false,delta,&sprites_->background);
         else main_->update(held,shift,false,delta,&sprites_->background);
+        if(main_->life().miss_time || main_->life().respawn_time || main_->game_over())
+            focus_indicator_={};
+        else if(main_->frames()!=before)
+            focus_indicator_.update(main_->focused_shot());
     }
     void try_begin_pause(std::uint16_t held) {
         if(restart_escape_guard_ || (sampled_main() && !input_loop_active_))return;
@@ -3756,6 +3841,7 @@ private:
         });
         sound_timeline_->enter(application::Program::main,application_.generation(),r.config);
         main_->set_sound_sink([this](const sound::Action& a){sound_->handle(a);});
+        focus_indicator_={};
         main_->load_stage(sprites_->standard);
         if(practice_target_) {
             practice_building_=practice_target_->kind==practice::TargetKind::boss;
@@ -3948,9 +4034,13 @@ private:
         const auto* retained=!dialog_resume_indices_.empty() && main_->frames()==dialog_resume_frame_
             ? &dialog_resume_indices_ : nullptr;
         const bool show_graze=visual_aids && menu_.visual().show_graze && !application_.resident().demo_number;
-        return render_main(*sprites_,*main_,application_.resident().playchar,tone,retained,show_graze,motion_history,progress);
+        const auto* focus=visual_aids && menu_.visual().hitboxes!=menu::Hitboxes::off &&
+            !application_.resident().demo_number && !main_->life().miss_time && !main_->life().respawn_time
+            ? &focus_indicator_ : nullptr;
+        return render_main(*sprites_,*main_,application_.resident().playchar,tone,retained,show_graze,motion_history,progress,focus);
     }
     void begin_dialog(bool post,const Frame* front=nullptr) {
+        focus_indicator_={};
         if(loaded_stage_==6)
             apply_extra_dialog_resources(extra_dialog_resources_.begin(unsigned(application_.resident().playchar)));
         // Easy uses a newly loaded _DM04B/_DM14B script, not the normal
@@ -4063,7 +4153,6 @@ private:
     }
     void render_visual_aids(Frame& frame) const {
         if(application_.resident().demo_number)return;
-        using th04::portable::motion::Point;
         const auto& visual=menu_.visual();
         const auto shake=main_->playfield_shift();
         const auto floor16=th04::portable::motion::floor_pixel;
@@ -4084,15 +4173,10 @@ private:
                 pixel(x0,y,color);pixel(x1,y,color);
             }
         }
-        if(!main_->life().miss_time && !main_->life().respawn_time && (visual.hitboxes==menu::Hitboxes::all ||
-            (visual.hitboxes==menu::Hitboxes::focus && main_->focused_shot()))) {
-            const Point p=main_->player().position().current;
-            const int x=32+floor16(p.x),y=16+floor16(p.y);
-            for(int dy=-4;dy<=4;++dy)for(int dx=-4;dx<=4;++dx) {
-                const int distance=std::abs(dx)+std::abs(dy);
-                if(distance<=4)
-                    pixel(x+dx,y+dy,distance==4 ? 0xff0a0a18 : distance<=1 ? 0xffff2b6f : 0xffffffff);
-            }
+        if(visual.hitboxes!=menu::Hitboxes::off && !main_->life().miss_time && !main_->life().respawn_time) {
+            const auto p=main_->player().position().current;
+            const unsigned opacity=visual.hitboxes==menu::Hitboxes::all ? 100 : focus_indicator_.marker_opacity();
+            draw_focus_marker(frame,32+floor16(p.x)+shake.x,16+floor16(p.y)+shake.y,opacity,visual.hitbox_center_dot);
         }
         const bool boss=main_->boss_active();
         const bool mid=!boss && main_->midboss_state().active;
@@ -4175,7 +4259,7 @@ private:
         };
         const auto& target=practice_menu_.target();
         text(48,24,practice_menu_.advanced() ? "Practice - Advanced Settings" : "Practice Setup",true);
-        text(48,48,std::string(practice_character_==application::Playchar::reimu ? "Reimu" : "Marisa")+
+        text(480,24,std::string(practice_character_==application::Playchar::reimu ? "Reimu" : "Marisa")+
             (practice_shot_==application::ShotType::a ? " A" : " B"));
         if(screen_==Screen::practice_result) {
             text(48,118,practice_completion_,true);
@@ -4192,15 +4276,15 @@ private:
         for(std::size_t row=0;row<practice_menu_.row_count();++row) {
             if(!practice_menu_.row_visible(row))continue;
             const bool selected=practice_menu_.row()==row;
-            const int y=70+visible++*16;
+            const int y=(practice_menu_.advanced() ? 70 : 52)+visible++*16;
             text(48,y,std::string(selected ? "> " : "  ")+practice_menu_.label(row),selected);
             auto value=practice_menu_.value(row);
             if(!practice_menu_.advanced() && row==unsigned(practice::Row::power))
                 value+="  Lv "+std::to_string(shot::level_for_power(std::uint8_t(practice_menu_.selected_settings().power)));
             text(270,y,value,selected);
         }
-        text(48,332,practice_message_.empty() ? "Clean start. No Story scores or replays." : practice_message_,!practice_message_.empty());
-        text(48,360,practice_menu_.editing_number() ? "0-9: Type   Backspace: Erase   Enter: Apply   Esc: Cancel" :
+        text(48,348,practice_message_.empty() ? "Clean start. No Story scores or replays." : practice_message_,!practice_message_.empty());
+        text(48,374,practice_menu_.editing_number() ? "0-9: Type   Backspace: Erase   Enter: Apply   Esc: Cancel" :
             practice_menu_.direct_entry() ? "0-9: Type   Hold Left/Right: Fast   Enter: Edit" :
             practice_menu_.repeats_number() ? "Up/Down: Row   Hold Left/Right: Fast   Esc: Back" :
             "Up/Down: Row   Left/Right: Change   Z: OK   Esc: Back");
@@ -4428,6 +4512,7 @@ private:
         throw std::logic_error("invalid portable front-end screen");
     }
 
+    FocusIndicator focus_indicator_{};
     bool stage_eyecatch_enabled_=false;
     std::optional<unsigned> stage_eyecatch_frame_;
     th04::portable::pc98_palette::Palette eyecatch_palette_{};
@@ -5526,7 +5611,8 @@ void run_title(
             for(unsigned i=0;i<count;++i)scene.advance_sampled(std::uint16_t(held),false,source,false);
         };
         const auto row=[](FrontEnd& scene,std::size_t expected) {
-            for(unsigned i=0;i<16 && scene.practice_menu().row()!=expected;++i)scene.input(Input::down);
+            for(std::size_t i=0;i<scene.practice_menu().row_count() && scene.practice_menu().row()!=expected;++i)
+                scene.input(Input::down);
             require_view(scene.practice_menu().row()==expected,"Practice menu row not reachable");
         };
         const auto start=[&](FrontEnd& scene) {row(scene,unsigned(practice::Row::start));scene.input(Input::confirm);};
@@ -5546,8 +5632,24 @@ void run_title(
             auto visual_assets=assets;visual_assets.save_directory=(out/"visual-save").string();
             const auto cfg_path=fs::path(visual_assets.save_directory)/"MIKO.CFG";
             cfg::HostStore::commit_file(cfg_path,cfg::save(cfg::Bytes(10),cfg::encode(menu::Options{}),true).file);
-            const std::string previous="TH04VIS1 1 0 0\n";
-            cfg::HostStore::commit_file(cfg_path.parent_path()/"visual-options.txt",Bytes(previous.begin(),previous.end()));
+            const auto file=cfg_path.parent_path()/"visual-options.txt";
+            const auto set_file=[&](const std::string& text) {
+                cfg::HostStore::commit_file(file,Bytes(text.begin(),text.end()));
+            };
+            const auto load_visual=[&]{return cfg::HostStore(cfg_path.parent_path()).visual();};
+            require_view(load_visual()==menu::VisualOptions{} && fs::exists(file),"Missing first-run visual defaults");
+            set_file("TH04VIS4 0 1 0 0 1 1\n");
+            auto custom=menu::VisualOptions{};custom.vsync=true;
+            require_view(load_visual()==custom && load_visual()==custom,"Legacy VSync or new defaults lost during migration");
+            set_file("TH04VIS6 0 1 0 0 1 1 0 1\n");
+            custom.smooth_motion=false;
+            require_view(load_visual()==custom && load_visual()==custom,"Explicit legacy Smooth Motion override lost");
+            set_file("TH04VIS7\r\nVSync=1\r\nSmoothMotion=0\r\nEnhancedInput=0\r\nHitboxes=9\r\nDisplay=-1\r\n"
+                "StageIntro=0\r\nShowGraze=1\r\nPracticeAdvanced=1\r\nHitboxCenterDot=1\r\n");
+            custom.enhanced_input=false;custom.show_stage_intro=false;custom.show_graze=true;
+            custom.practice_advanced=true;custom.hitbox_center_dot=true;
+            require_view(load_visual()==custom,"File-only overrides or invalid value fallback failed");
+            set_file("TH04VIS1 1 0 0\n");
             FrontEnd scene(background,numerals,labels,cursors,selection_background,portraits,&visual_assets);
             scene.enable_configuration();scene.enable_registration();
             require_view(scene.menu_state().visual()==menu::VisualOptions{true,menu::Hitboxes::off,menu::Display::windowed,false},
@@ -5556,32 +5658,17 @@ void run_title(
             scene.input(Input::confirm);
             while(scene.menu_state().selection()!=unsigned(menu::OptionChoice::more_info))scene.input(Input::down);
             scene.input(Input::down);scene.input(Input::right);
-            scene.input(Input::down);scene.input(Input::right);
             scene.input(Input::down);
             unsigned attempts=0;
             scene.apply_display_mode([&](menu::Display mode,bool){++attempts;return mode!=menu::Display::exclusive;});
             scene.input(Input::right);scene.input(Input::right);
-            require_view(attempts==2 && scene.menu_state().visual()==menu::VisualOptions{true,menu::Hitboxes::focus,menu::Display::borderless,true},
+            require_view(attempts==2 && scene.menu_state().visual()==menu::VisualOptions{true,menu::Hitboxes::focus,menu::Display::borderless},
                 "Option display failure did not roll back");
             scene.input(Input::left);
-            scene.input(Input::down);scene.input(Input::down);
-            require_view(scene.menu_state().selection()==unsigned(menu::OptionChoice::vsync),"VSync menu row not reachable");
-            scene.input(Input::confirm);
-            require_view(attempts==4 && scene.menu_state().visual().vsync,"VSync did not reach the display backend");
-#ifdef _WIN32
             scene.input(Input::down);
-            require_view(scene.menu_state().selection()==unsigned(menu::OptionChoice::smooth_motion) &&
-                !scene.menu_state().visual().smooth_motion,"Legacy visual settings changed the Smooth Motion default");
-            scene.input(Input::confirm);
-            require_view(scene.menu_state().visual().smooth_motion && attempts==4,
-                "Smooth Motion must toggle without resetting the presenter");
-#endif
-            scene.input(Input::down);
-            require_view(scene.menu_state().selection()==unsigned(menu::OptionChoice::input_mode) &&
-                !scene.menu_state().visual().enhanced_input,"Legacy visual settings changed the input default");
-            scene.input(Input::confirm);
-            require_view(scene.menu_state().visual().enhanced_input && attempts==4,
-                "Enhanced keyboard input reset the presenter");
+            require_view(scene.menu_state().selection()==unsigned(menu::OptionChoice::reset) && attempts==3,
+                "Display Mode must lead directly to Reset without switching display modes");
+            while(scene.menu_state().selection()!=unsigned(menu::OptionChoice::hitboxes))scene.input(Input::up);
             write_bmp((out/"visual-options.bmp").string(),scene.frame());
             const auto expected=scene.menu_state().visual();
             scene.input(Input::cancel);
@@ -5590,19 +5677,33 @@ void run_title(
             while(scene.menu_state().selection())scene.input(Input::down);
             scene.input(Input::confirm);scene.input(Input::confirm);scene.input(Input::confirm);
             for(unsigned i=0;i<80;++i)scene.advance(0,false,false);
-            const auto has_marker=[](FrontEnd& view) {
+            const auto has_marker=[](FrontEnd& view,std::uint32_t center=0xffffffffu) {
                 const auto p=view.main_state().player().position().current;
                 const auto shake=view.main_state().playfield_shift();
                 const int x=32+motion::floor_pixel(p.x)+shake.x,y=16+motion::floor_pixel(p.y)+shake.y;
                 const auto& pixels=view.frame().pixels;
-                return pixels[y*640+x]==0xffff2b6fu && pixels[y*640+x+2]==0xffffffffu &&
-                    pixels[y*640+x+4]==0xff0a0a18u && pixels[(y-4)*640+x]==0xff0a0a18u;
+                return pixels[y*640+x]==center && pixels[y*640+x+2]==0xffffffffu &&
+                    pixels[y*640+x+3]==0xff1caa56u && pixels[(y-3)*640+x]==0xff1caa56u;
             };
             scene.repaint();require_view(!has_marker(scene),"focus marker visible with Shift released");
             scene.advance(0,true);require_view(has_marker(scene),"focus marker missing with Shift held");
             write_bmp((out/"focus-hitbox.bmp").string(),scene.frame());
-            scene.advance(0,false);require_view(!has_marker(scene),"focus marker remained after Shift release");
-            reload.save_visual({true,menu::Hitboxes::all,menu::Display::windowed});
+            for(unsigned frame=1;frame<=FocusIndicator::fade_frames;++frame) {
+                scene.advance(0,false);
+                if(frame<=2)require_view(has_marker(scene),"Focus marker dimmed in the first two release frames");
+                if(frame==3)write_bmp((out/"focus-fade.bmp").string(),scene.frame());
+                if(frame==FocusIndicator::fade_frames)
+                    require_view(!has_marker(scene),"Focus marker remained after the six-frame fade");
+            }
+            scene.advance(0,true);scene.advance(0,false);
+            for(unsigned i=0;i<8;++i)scene.repaint();
+            require_view(has_marker(scene),"Repainting consumed the release delay");
+            scene.advance(0,false);scene.advance(0,false);scene.advance(0,true);
+            require_view(has_marker(scene),"Refocusing failed to restore the marker mid-fade");
+            auto all_settings=reload.visual();
+            all_settings.hitboxes=menu::Hitboxes::all;
+            all_settings.hitbox_center_dot=true;
+            reload.save_visual(all_settings);
             FrontEnd all(background,numerals,labels,cursors,selection_background,portraits,&visual_assets);
             all.enable_configuration();all.enable_registration();
             all.input(Input::confirm);all.input(Input::confirm);all.input(Input::confirm);
@@ -5619,7 +5720,7 @@ void run_title(
                 all.advance(0,false,false);
                 if(!all.main_state().contacts().empty() && i%8==0) {
                     all.repaint();
-                    drew_hazard=cyan_count()>before+20 && has_marker(all);
+                    drew_hazard=cyan_count()>before+20 && has_marker(all,0xff0041ebu);
                 }
             }
             require_view(drew_hazard,"All mode did not draw visible cyan hazards and the player marker");
@@ -5812,16 +5913,25 @@ void run_title(
                 "Practice retry retained previous run statistics");
         }
         {
-            FrontEnd scene(background,numerals,labels,cursors,selection_background,portraits,&assets);
-            setup(scene,0,0);
+            namespace cfg=th04::portable::configuration;
+            auto input=assets;
+            input.save_directory=(out/"advanced-save").string();
+            const auto save=fs::path(input.save_directory);
+            cfg::HostStore::commit_file(save/"MIKO.CFG",cfg::save(cfg::Bytes(10),cfg::encode(menu::Options{}),true).file);
+            cfg::HostStore store(save);
+            auto options=store.visual();
+            options.practice_advanced=true;
+            store.save_visual(options);
+            FrontEnd scene(background,numerals,labels,cursors,selection_background,portraits,&input);
+            scene.enable_configuration();setup(scene,0,0,true);
             for(const auto setting:{practice::Row::lives,practice::Row::bombs,practice::Row::power,
-                practice::Row::dream,practice::Row::rank,practice::Row::rank_lock,practice::Row::score,practice::Row::seed}) {
+                practice::Row::dream,practice::Row::rank,practice::Row::rank_lock,practice::Row::score,
+                practice::Row::point_items,practice::Row::graze,practice::Row::seed}) {
                 row(scene,unsigned(setting));scene.input(Input::right);
             }
             row(scene,unsigned(practice::Row::advanced));scene.input(Input::confirm);
             for(const auto setting:{practice::AdvancedRow::continues,practice::AdvancedRow::extends,
-                practice::AdvancedRow::misses,practice::AdvancedRow::bombs_used,practice::AdvancedRow::point_items,
-                practice::AdvancedRow::graze,practice::AdvancedRow::power_overflow}) {
+                practice::AdvancedRow::misses,practice::AdvancedRow::bombs_used,practice::AdvancedRow::power_overflow}) {
                 row(scene,unsigned(setting));scene.input(Input::right);
             }
             scene.repaint();write_bmp((out/"advanced.bmp").string(),scene.frame());
@@ -5839,6 +5949,33 @@ void run_title(
                 main.scoreboard().maximum==expected.performance && main.awarded_score_units()*10==expected.score &&
                 expected.fixed_seed && scene.resident().random_seed_source==expected.seed,
                 "Practice options did not reach gameplay state");
+
+            options.practice_advanced=false;
+            store.save_visual(options);
+            FrontEnd hidden(background,numerals,labels,cursors,selection_background,portraits,&input);
+            hidden.enable_configuration();setup(hidden,0,0,true);
+            require_view(!hidden.practice_menu().row_visible(unsigned(practice::Row::advanced)) &&
+                hidden.practice_menu().selected_settings().misses==expected.misses,"Saved Practice counters lost while hidden");
+            row(hidden,unsigned(practice::Row::graze));hidden.input(Input::right);
+            start(hidden);
+            const auto& clean=hidden.main_state();
+            require_view(!clean.life().misses && !clean.life().bombs_used && !clean.scoreboard().digits[0] &&
+                !clean.scoreboard().extends && !clean.score().power_overflow &&
+                clean.score().stage_point_items_collected==expected.point_items &&
+                clean.bullets().snapshot().graze==expected.graze+1,"Advanced visibility changed the wrong starting values");
+
+            options.practice_advanced=true;
+            store.save_visual(options);
+            FrontEnd restored(background,numerals,labels,cursors,selection_background,portraits,&input);
+            restored.enable_configuration();setup(restored,0,0,true);
+            require_view(restored.practice_menu().row_visible(unsigned(practice::Row::advanced)) &&
+                restored.practice_menu().selected_settings().misses==expected.misses &&
+                restored.practice_menu().selected_settings().power_overflow==expected.power_overflow &&
+                restored.practice_menu().selected_settings().graze==expected.graze+1,"Reopening Advanced Settings lost saved counters");
+            restored.input(Input::left);
+            row(restored,unsigned(practice::Row::category));restored.input(Input::right);
+            row(restored,unsigned(practice::Row::start));
+            write_bmp((out/"extra-practice-setup.bmp").string(),restored.frame());
         }
         {
             FrontEnd first(background,numerals,labels,cursors,selection_background,portraits,&assets);
@@ -5892,6 +6029,10 @@ void run_title(
             cfg::HostStore::commit_file(save/"MIKO.CFG",cfg::save(cfg::Bytes(10),cfg::encode(menu::Options{}),true).file);
             std::uint32_t frame_at=0,rng_at=0;int hp_at=0;
             std::vector<std::uint32_t> reveal_on,titles_on;
+            if(!boss_entry) {
+                cfg::HostStore store(save);auto options=store.visual();
+                options.practice_advanced=true;store.save_visual(options);
+            }
             {
                 FrontEnd scene(background,numerals,labels,cursors,selection_background,portraits,&input);
                 scene.enable_configuration();scene.enable_stage_eyecatch();setup(scene,0,0);
@@ -5903,6 +6044,11 @@ void run_title(
                         row(scene,unsigned(practice::Row::target));scene.input(Input::right);
                         require_view(practice::enraged_start(scene.practice_menu().target().target),"Enraged replay fixture selected the wrong target");
                     }
+                }
+                if(!boss_entry) {
+                    row(scene,unsigned(practice::Row::advanced));scene.input(Input::confirm);
+                    row(scene,unsigned(practice::AdvancedRow::misses));scene.input(Input::right);
+                    scene.input(Input::cancel);
                 }
                 row(scene,unsigned(practice::Row::seed));
                 for(char digit:std::to_string(0x4d41494fu))require_view(scene.practice_number_key(digit-'0'),"Practice replay seed input");
@@ -5946,7 +6092,8 @@ void run_title(
             const auto tape=native_replay::load(native_replay::slot_path(input.replay_directory,0));
             require_view(tape.practice_entry && tape.seed==0x4d41494fu &&
                 (tape.practice_entry->target.kind==practice::TargetKind::boss)==boss_entry,"Practice replay metadata missing");
-            cfg::HostStore store(save);auto options=store.visual();options.show_stage_intro=false;store.save_visual(options);
+            cfg::HostStore store(save);auto options=store.visual();options.show_stage_intro=false;
+            options.practice_advanced=false;store.save_visual(options);
             FrontEnd viewer(background,numerals,labels,cursors,selection_background,portraits,&input);
             viewer.enable_configuration();viewer.enable_registration();viewer.enable_native_replay();viewer.enable_stage_eyecatch();
             while(viewer.menu_state().selection()!=unsigned(menu::MainChoice::replay))viewer.input(Input::down);
@@ -5954,6 +6101,8 @@ void run_title(
             require_view(viewer.watching_replay() && !viewer.stage_eyecatch_active(),"Practice replay must skip the disabled eyecatch");
             for(unsigned i=0;i<450 && viewer.practice_building();++i)key(viewer,0);
             require_view(viewer.watching_replay() && !viewer.practice_building(),"Practice replay reconstruction failed");
+            if(!boss_entry)require_view(viewer.main_state().life().misses==1,
+                "Hidden Advanced Settings overrode replayed Practice counters");
             for(std::size_t i=0;i+1<tape.steps.size();++i) {
                 key(viewer,0);
                 if(!boss_entry && (i+1==35 || i+1==107)) {
@@ -6065,10 +6214,9 @@ void run_title(
             namespace cfg=th04::portable::configuration;
             const auto dir=fs::path(assets.save_directory);
             cfg::HostStore::commit_file(dir/"MIKO.CFG",cfg::save(cfg::Bytes(10),cfg::encode(menu::Options{}),true).file);
-            cfg::HostStore settings(dir);
-            auto visual=settings.visual();visual.enhanced_input=true;settings.save_visual(visual);
             FrontEnd scene(background,numerals,labels,cursors,selection_background,portraits,&assets);
             scene.enable_configuration();
+            require_view(scene.menu_state().visual().enhanced_input,"New profiles must default to Enhanced input");
             scene.enable_registration();scene.enable_native_replay();
             for(unsigned i=0;i<3;++i)scene.input(menu::Input::confirm);
             std::int64_t now=0;
@@ -6125,7 +6273,13 @@ void run_title(
             tape.logic_timing->slowdown_tenths()==14,"Replay logic timing counted intentional delay, catch-up, or pause");
         const auto score=fs::path(assets.save_directory)/"GENSOU.SCR";
         const auto read_score=[&]{std::ifstream in(score,std::ios::binary);return Bytes(std::istreambuf_iterator<char>(in),{});};
+        th04::portable::configuration::HostStore playback_settings(assets.save_directory);
+        auto playback_visual=playback_settings.visual();
+        playback_visual.enhanced_input=false;
+        playback_settings.save_visual(playback_visual);
         FrontEnd viewer(background,numerals,labels,cursors,selection_background,portraits,&assets);
+        viewer.enable_configuration();
+        require_view(!viewer.menu_state().visual().enhanced_input,"File-only Original input override was ignored");
         viewer.enable_registration();viewer.enable_native_replay();
         const auto before=read_score();
         std::uint64_t replay_pcm=0;

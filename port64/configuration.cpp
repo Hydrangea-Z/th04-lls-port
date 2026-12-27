@@ -54,6 +54,45 @@ Options encode(const menu::Options& o) {return {o.rank,o.lives,o.bombs,o.bgm_mod
 menu::Options decode(const Options& o) {
     return {o[0],o[1],o[2],o[3],o[4],o[5]!=0};
 }
+namespace {
+void write_visual(const fs::path& path,const menu::VisualOptions& v) {
+    const auto text="TH04VIS7\nMoreInfo="+std::to_string(v.more_info)+
+        "\n# Hitboxes: 0=Off, 1=On Focus, 2=All"
+        "\nHitboxes="+std::to_string(unsigned(v.hitboxes))+
+        "\nHitboxCenterDot="+std::to_string(v.hitbox_center_dot)+
+        "\nDisplay="+std::to_string(unsigned(v.display))+
+        "\nShowGraze="+std::to_string(v.show_graze)+
+        "\nStageIntro="+std::to_string(v.show_stage_intro)+
+        "\nVSync="+std::to_string(v.vsync)+
+        "\nSmoothMotion="+std::to_string(v.smooth_motion)+
+        "\nEnhancedInput="+std::to_string(v.enhanced_input)+
+        "\n# Show advanced counters in Practice Setup"
+        "\nPracticeAdvanced="+std::to_string(v.practice_advanced)+"\n";
+    HostStore::commit_file(path,Bytes(text.begin(),text.end()));
+}
+void read_visual(std::istream& input,menu::VisualOptions& v) {
+    std::string line;
+    while(std::getline(input,line)) {
+        if(!line.empty() && line.back()=='\r')line.pop_back();
+        const auto pos=line.find('=');
+        if(pos==std::string::npos || pos+2!=line.size())continue;
+        const auto key=line.substr(0,pos);
+        const int n=line.back()-'0';
+        if(n<0 || n>2)continue;
+        if(key=="Hitboxes")v.hitboxes=menu::Hitboxes(n);
+        else if(key=="Display")v.display=menu::Display(n);
+        else if(n>1)continue;
+        else if(key=="MoreInfo")v.more_info=n;
+        else if(key=="ShowGraze")v.show_graze=n;
+        else if(key=="StageIntro")v.show_stage_intro=n;
+        else if(key=="VSync")v.vsync=n;
+        else if(key=="SmoothMotion")v.smooth_motion=n;
+        else if(key=="EnhancedInput")v.enhanced_input=n;
+        else if(key=="HitboxCenterDot")v.hitbox_center_dot=n;
+        else if(key=="PracticeAdvanced")v.practice_advanced=n;
+    }
+}
+}
 HostStore::HostStore(fs::path directory):path_(std::move(directory)/"MIKO.CFG") {
     if(fs::exists(path_)) {
         std::ifstream input(path_,std::ios::binary);require(bool(input),"cannot read native configuration");
@@ -76,30 +115,35 @@ HostStore::HostStore(fs::path directory):path_(std::move(directory)/"MIKO.CFG") 
     std::string value;
     if(language && std::getline(language,value) && value=="en" && language.peek()==std::char_traits<char>::eof())
         language_=menu::Language::english;
-    std::ifstream visual(path_.parent_path()/"visual-options.txt");
-    unsigned info=0,boxes=0,display=0,graze=0,intro=1,vsync=0,smooth_motion=0,enhanced_input=0;
-    if(visual>>value>>info>>boxes>>display && info<=1 && boxes<=2 && display<=2) {
-        const bool valid=value=="TH04VIS1" ||
-            (value=="TH04VIS2" && bool(visual>>graze)) ||
-            (value=="TH04VIS3" && bool(visual>>graze>>intro)) ||
-            (value=="TH04VIS4" && bool(visual>>graze>>intro>>vsync)) ||
-            (value=="TH04VIS5" && bool(visual>>graze>>intro>>vsync>>smooth_motion)) ||
-            (value=="TH04VIS6" && bool(visual>>graze>>intro>>vsync>>smooth_motion>>enhanced_input));
-        visual>>std::ws;
-        if(valid && visual.eof() && graze<=1 && intro<=1 && vsync<=1 && smooth_motion<=1 && enhanced_input<=1)
-            visual_={info!=0,menu::Hitboxes(boxes),menu::Display(display),graze!=0,intro!=0,vsync!=0,smooth_motion!=0,enhanced_input!=0};
+    const auto file=path_.parent_path()/"visual-options.txt";
+    if(!fs::exists(file)) {
+        write_visual(file,visual_);
+        return;
     }
+    std::ifstream visual(file);
+    if(!(visual>>value))return;
+    if(value=="TH04VIS7") {
+        read_visual(visual,visual_);
+        return;
+    }
+    // Old writers omitted trailing disabled settings. Use the new defaults
+    // for absent fields and honor every explicitly stored value.
+    if(value.size()!=8 || value.compare(0,7,"TH04VIS")!=0 || value.back()<'1' || value.back()>'6')return;
+    unsigned fields[]={0,0,0,visual_.show_graze,visual_.show_stage_intro,visual_.vsync,
+        visual_.smooth_motion,visual_.enhanced_input};
+    const unsigned count=unsigned(value.back()-'1')+3;
+    for(unsigned i=0;i<count;++i)
+        if(!(visual>>fields[i]) || fields[i]>(i==1 || i==2 ? 2u : 1u))return;
+    visual>>std::ws;
+    if(!visual.eof() || visual.bad())return;
+    visual.close();
+    visual_={fields[0]!=0,menu::Hitboxes(fields[1]),menu::Display(fields[2]),fields[3]!=0,
+        fields[4]!=0,fields[5]!=0,fields[6]!=0,fields[7]!=0};
+    write_visual(file,visual_);
 }
 void HostStore::save_visual(menu::VisualOptions options) {
     if(options==visual_)return;
-    const auto version=options.enhanced_input ? "TH04VIS6 " : options.smooth_motion ? "TH04VIS5 " : "TH04VIS4 ";
-    auto text=std::string(version)+std::to_string(options.more_info)+" "+std::to_string(unsigned(options.hitboxes))+" "+
-        std::to_string(unsigned(options.display))+" "+std::to_string(options.show_graze)+" "+std::to_string(options.show_stage_intro)+" "+
-        std::to_string(options.vsync);
-    if(options.smooth_motion || options.enhanced_input)text+=" "+std::to_string(options.smooth_motion);
-    if(options.enhanced_input)text+=" 1";
-    text+='\n';
-    commit_file(path_.parent_path()/"visual-options.txt",Bytes(text.begin(),text.end()));
+    write_visual(path_.parent_path()/"visual-options.txt",options);
     visual_=options;
 }
 void HostStore::save_language(menu::Language language) {

@@ -192,7 +192,7 @@ void check_locked_extra() {
 }
 
 void check_back_actions() {
-    State state;
+    State state(false,{},0,true);
     expect(state.handle(Input::up).kind == ResultKind::none && state.row() == unsigned(Row::back),
         "Up from Stage must wrap to Back");
     for (const auto arrow : {Input::left, Input::right}) {
@@ -201,7 +201,7 @@ void check_back_actions() {
     }
     expect(state.handle(Input::confirm).kind == ResultKind::back, "confirming Back must return to character/shot selection");
     constexpr std::string_view main_labels[]{"Stage", "Category", "Boss", "Attack Group", "Start Point", "Life Stock", "Bomb Stock", "Power", "Dream",
-        "Rank", "Rank Lock", "Score", "Seed", "Advanced Settings", "Start Practice", "Back"};
+        "Rank", "Rank Lock", "Score", "Stage Point Items", "Stage Graze", "Seed", "Advanced Settings", "Start Practice", "Back"};
     expect(!state.advanced() && state.row_count() == std::size(main_labels), "setup row count is incorrect");
     for (std::size_t i = 0; i < state.row_count(); ++i) {
         if(!state.row_visible(i))continue;
@@ -212,15 +212,14 @@ void check_back_actions() {
     focus(state, unsigned(Row::advanced));
     expect(state.handle(Input::confirm).kind == ResultKind::none && state.advanced() && state.row() == unsigned(AdvancedRow::continues),
         "Advanced Settings did not open on its first row");
-    constexpr std::string_view advanced_labels[]{"Timedown", "Continues", "Extends", "Misses", "Bombs Used",
-        "Stage Point Items", "Stage Graze", "Power Overflow", "Reset Defaults", "Back"};
+    constexpr std::string_view advanced_labels[]{"Continues", "Extends", "Misses", "Bombs Used",
+        "Power Overflow", "Reset Defaults", "Back"};
     expect(state.row_count() == std::size(advanced_labels), "advanced row count is incorrect");
-    expect(!state.row_visible(unsigned(AdvancedRow::timedown)),"Legacy Timedown still appears in settings");
-    for (std::size_t i = 1; i < state.row_count(); ++i) {
+    for (std::size_t i = 0; i < state.row_count(); ++i) {
         expect(state.row() == i && state.label(i) == advanced_labels[i], "incorrect advanced label or ordering");
         expect(state.handle(Input::down).kind == ResultKind::none, "Down invoked an advanced action");
     }
-    expect(state.row() == unsigned(AdvancedRow::continues), "Down from advanced Back must skip legacy Timedown");
+    expect(state.row() == unsigned(AdvancedRow::continues), "Down from advanced Back must wrap to Continues");
     expect(state.handle(Input::cancel).kind == ResultKind::none && !state.advanced() && state.row() == unsigned(Row::advanced),
         "Esc on Advanced Settings must return to setup, not character selection");
     state.handle(Input::confirm);
@@ -230,7 +229,7 @@ void check_back_actions() {
 }
 
 void check_numeric_editor() {
-    State state;
+    State state(false,{},0,true);
     focus(state, unsigned(Row::score));
     const auto type=[&](std::string_view digits){for(char digit:digits)expect(state.number_key(digit-'0'),"numeric key rejected");};
     focus(state,unsigned(Row::score));
@@ -261,8 +260,12 @@ void check_numeric_editor() {
     expect(!state.repeat(2'500'000'000),"repeat leaked onto the next row");
     focus(state,unsigned(Row::dream));state.arm_repeat(Input::right,3'000'000'000);
     expect(!state.number_key(1) && !state.repeat(4'000'000'000),"single-digit field changed input rules");
+    for(auto row:{Row::point_items,Row::graze}) {
+        focus(state,unsigned(row));type("125");state.handle(Input::confirm);
+        expect(state.value(state.row())=="125","setup counter direct entry did not commit");
+    }
     focus(state,unsigned(Row::advanced));state.handle(Input::confirm);
-    for(auto row:{AdvancedRow::misses,AdvancedRow::bombs_used,AdvancedRow::point_items,AdvancedRow::graze}) {
+    for(auto row:{AdvancedRow::misses,AdvancedRow::bombs_used}) {
         focus(state,unsigned(row));type("125");state.handle(Input::confirm);
         expect(state.value(state.row())=="125","advanced direct entry did not commit");
     }
@@ -273,7 +276,7 @@ void check_settings() {
     options.lives = 1;
     options.bombs = 0;
     options.rank = 3;
-    State state(true, options, 0);
+    State state(true, options, 0, true);
     expect(state.selected_settings().lives == 1 && state.selected_settings().bombs == 0 &&
         state.selected_settings().performance == 22, "practice did not inherit configured stock and native rank");
     const auto change = [&](Row row, Input input, std::string_view next, bool fast = false) {
@@ -291,6 +294,8 @@ void check_settings() {
     change(Row::score, Input::right, "0");
     change(Row::score, Input::right, "100000", true);
     change(Row::score, Input::right, "100010");
+    change(Row::point_items, Input::left, "255");
+    change(Row::graze, Input::left, "999");
     change(Row::seed, Input::left, "4294967295");
     change(Row::seed, Input::right, "Random");
     change(Row::seed, Input::right, "0");
@@ -319,13 +324,10 @@ void check_settings() {
         expect(state.handle(input).kind == ResultKind::none && state.value(unsigned(row)) == next,
             "advanced field failed to edit: " + std::string(state.label(unsigned(row))));
     };
-    expect(!state.row_visible(unsigned(AdvancedRow::timedown)),"Timedown is a Start Point, not an advanced row");
     advanced_change(AdvancedRow::continues, Input::left, "3");
     advanced_change(AdvancedRow::extends, Input::left, "10");
     advanced_change(AdvancedRow::misses, Input::left, "255");
     advanced_change(AdvancedRow::bombs_used, Input::left, "255");
-    advanced_change(AdvancedRow::point_items, Input::left, "255");
-    advanced_change(AdvancedRow::graze, Input::left, "999");
     advanced_change(AdvancedRow::power_overflow, Input::left, "42");
     const auto edited = state.selected_settings();
     expect(!edited.timedown && edited.continues == 3 && edited.extends == 10 && edited.misses == 255 && edited.bombs_used == 255 &&
@@ -342,16 +344,34 @@ void check_settings() {
     expect(!state.selected_settings().timedown, "unsupported alternative retained Timedown");
     focus(state, unsigned(Row::advanced));
     state.handle(Input::confirm);
-    expect(!state.row_visible(unsigned(AdvancedRow::timedown)) && !state.selected_settings().timedown,
-        "Unsupported target exposed legacy Timedown");
+    expect(!state.selected_settings().timedown,"Unsupported target retained legacy Timedown");
     focus(state, unsigned(AdvancedRow::reset));
     expect(state.handle(Input::confirm).kind == ResultKind::none && state.advanced(), "Reset Defaults left the advanced page");
     const auto& restored = state.selected_settings();
     expect(!restored.timedown && !restored.continues && !restored.extends && !restored.misses && !restored.bombs_used &&
-        !restored.point_items && !restored.graze && !restored.power_overflow, "Reset Defaults missed an advanced field");
+        !restored.power_overflow, "Reset Defaults missed an advanced field");
+    expect(restored.point_items==255 && restored.graze==999,"Reset Defaults changed the setup counters");
     expect(restored.lives == 15 && restored.bombs == 15 && restored.power == 128 && restored.dream == 7 &&
         restored.performance == 16 && restored.rank_lock && restored.score == 100010 && restored.fixed_seed &&
         restored.seed == 256 && state.target().target.phase == 7, "Reset Defaults changed setup settings or target");
+}
+void check_hidden_advanced_settings() {
+    State state;
+    expect(!state.row_visible(unsigned(Row::advanced)),"Advanced Settings must default to hidden");
+    Settings saved;
+    saved.continues=1;saved.extends=1;saved.misses=10;saved.bombs_used=2;saved.power_overflow=4;
+    saved.point_items=30;saved.graze=120;
+    expect(state.restore(state.target().target,saved),"Saved Practice settings did not restore");
+    focus(state,unsigned(Row::seed));
+    state.handle(Input::down);
+    expect(state.row()==unsigned(Row::start),"Hidden Advanced Settings intercepted navigation");
+    const auto launch=state.handle(Input::confirm);
+    const auto& applied=launch.settings;
+    expect(launch.kind==ResultKind::start &&
+        !applied.continues && !applied.extends && !applied.misses && !applied.bombs_used && !applied.power_overflow &&
+        applied.point_items==30 && applied.graze==120,"Hidden counters affected the launch");
+    expect(state.selected_settings().misses==10 && state.selected_settings().power_overflow==4,
+        "Hiding Advanced Settings erased saved values");
 }
 } // namespace
 
@@ -364,6 +384,7 @@ int main() {
         check_back_actions();
         check_numeric_editor();
         check_settings();
+        check_hidden_advanced_settings();
         std::cout << "Practice menu contracts passed\n";
         return 0;
     } catch (const std::exception& error) {

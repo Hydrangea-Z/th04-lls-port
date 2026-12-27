@@ -31,9 +31,25 @@ On Windows, copy `th04-port64.exe` and `port64/Play.bat` into `run`, then run `P
 
 ## In-game options
 
-- **Input Mode** defaults to **Original**, which uses PC-98 keyboard sampling. **Enhanced** buffers short keyboard presses for gameplay, including movement, Shot and Bomb. Hold Shift for focused movement. Replays use the input recorded by the game.
-- **Hitboxes** can show the player marker while focused or together with hazard outlines. The diamond marks the player's collision center.
-- **Smooth Motion** is an optional Windows setting that interpolates standard enemy bullets, player shots and items between game updates. The Windows GDI path also clears the black bars separately to avoid flashing the game viewport during a repaint.
+- **Hitboxes** switches between **Off** and **On Focus**. Hold Shift to show the green-edged white circle at the player's collision center and the rays around the player. The display fades over six game updates after Shift is released. The rays are drawn behind enemy bullets.
+- **Practice Setup** shows **Stage Point Items** and **Stage Graze** on its main page. With Advanced Settings hidden, new practice runs use default values for the hidden counters. Saved values return when Advanced Settings is enabled again. Replays use the input and practice settings recorded in the replay.
+
+### Configuration file
+
+Close the game before editing `visual-options.txt` in the save directory. On Windows, `Play.bat` uses `save-normal/visual-options.txt`. On Linux, the directory is set by `--save-dir`.
+
+| Setting | New profile default | What it controls |
+| --- | --- | --- |
+| `Hitboxes` | `1` | `0` turns markers off, `1` shows the player marker while focused, and `2` also shows hazard outlines. |
+| `HitboxCenterDot` | `0` | Set to `1` to add a blue pixel at the collision center. |
+| `StageIntro` | `1` | Set to `0` to hide stage introductions. |
+| `ShowGraze` | `0` | Set to `1` to show the graze counter. |
+| `EnhancedInput` | `1` | Buffers short keyboard presses for movement, Shot, and Bomb. Set to `0` for original PC-98 keyboard sampling. |
+| `SmoothMotion` | `1` | On Windows, interpolates standard enemy bullets, player shots, and items between game updates, including on 60 Hz displays. |
+| `VSync` | `0` | Set to `1` to request vertical synchronization. |
+| `PracticeAdvanced` | `0` | Set to `1` to show Advanced Settings in Practice Setup. |
+
+Older visual settings migrate to the named fields on launch. Explicitly saved values are preserved, and missing fields use the defaults. The Windows GDI path clears the black bars separately to avoid flashing the game viewport during a repaint.
 
 ## Source review
 

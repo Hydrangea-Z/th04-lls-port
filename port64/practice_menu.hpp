@@ -446,11 +446,11 @@ inline std::string_view attack_label(const TargetEntry& e) {
 }
 
 enum class Row : std::uint8_t {
-    stage, category, boss, group, target, lives, bombs, power, dream, rank, rank_lock, score, seed,
+    stage, category, boss, group, target, lives, bombs, power, dream, rank, rank_lock, score, point_items, graze, seed,
     advanced, start, back, count,
 };
 enum class AdvancedRow : std::uint8_t {
-    timedown, continues, extends, misses, bombs_used, point_items, graze, power_overflow,
+    continues, extends, misses, bombs_used, power_overflow,
     reset, back, count,
 };
 enum class ResultKind : std::uint8_t { none, start, back };
@@ -465,8 +465,9 @@ class State {
 public:
     State() : State(false) {}
     explicit State(bool extra_unlocked) : State(extra_unlocked, {}, 0) {}
-    State(bool extra_unlocked, const menu::Options& options, unsigned character)
-        : character_(character), normal_rank_(options.rank), extra_unlocked_(extra_unlocked) {
+    State(bool extra_unlocked, const menu::Options& options, unsigned character, bool show_advanced=false)
+        : character_(character), normal_rank_(options.rank), extra_unlocked_(extra_unlocked),
+          show_advanced_(show_advanced) {
         settings_.lives = options.lives;
         settings_.bombs = options.bombs;
         settings_.performance = initial_performance_[normal_rank_];
@@ -479,7 +480,8 @@ public:
     bool repeats_number() const { return !editing_number_ && number_range().max>=10; }
     std::size_t row_count() const { return advanced_ ? unsigned(AdvancedRow::count) : unsigned(Row::count); }
     bool row_visible(std::size_t r) const {
-        if(advanced_)return r!=unsigned(AdvancedRow::timedown); // Legacy Timedown remains a replay-only flag.
+        if(advanced_)return true;
+        if(r==unsigned(Row::advanced))return show_advanced_;
         if(r==unsigned(Row::boss))return boss_category() && stage_==6;
         if(r==unsigned(Row::group))return boss_category();
         return true;
@@ -552,11 +554,10 @@ public:
     const char* label(std::size_t index) const {
         constexpr std::array<const char*, unsigned(Row::count)> setup_labels{
             "Stage", "Category", "Boss", "Attack Group", "Start Point", "Life Stock", "Bomb Stock", "Power", "Dream", "Rank",
-            "Rank Lock", "Score", "Seed", "Advanced Settings", "Start Practice", "Back",
+            "Rank Lock", "Score", "Stage Point Items", "Stage Graze", "Seed", "Advanced Settings", "Start Practice", "Back",
         };
         constexpr std::array<const char*, unsigned(AdvancedRow::count)> advanced_labels{
-            "Timedown", "Continues", "Extends", "Misses", "Bombs Used", "Stage Point Items",
-            "Stage Graze", "Power Overflow", "Reset Defaults", "Back",
+            "Continues", "Extends", "Misses", "Bombs Used", "Power Overflow", "Reset Defaults", "Back",
         };
         return advanced_ ? advanced_labels[index] : setup_labels[index];
     }
@@ -565,14 +566,10 @@ public:
         if(editing_number_ && index==row_)return number_display();
         if (advanced_) {
             switch (AdvancedRow(index)) {
-            case AdvancedRow::timedown: return timedown_supported(target().target)
-                ? on_off(settings_.timedown) : "Unavailable";
             case AdvancedRow::continues: return std::to_string(settings_.continues);
             case AdvancedRow::extends: return std::to_string(settings_.extends);
             case AdvancedRow::misses: return std::to_string(settings_.misses);
             case AdvancedRow::bombs_used: return std::to_string(settings_.bombs_used);
-            case AdvancedRow::point_items: return std::to_string(settings_.point_items);
-            case AdvancedRow::graze: return std::to_string(settings_.graze);
             case AdvancedRow::power_overflow: return std::to_string(settings_.power_overflow);
             default: return {};
             }
@@ -590,6 +587,8 @@ public:
         case Row::rank: return std::to_string(settings_.performance);
         case Row::rank_lock: return on_off(settings_.rank_lock);
         case Row::score: return editing_number_ && index == row_ ? number_display() : std::to_string(settings_.score);
+        case Row::point_items: return std::to_string(settings_.point_items);
+        case Row::graze: return std::to_string(settings_.graze);
         case Row::seed: return editing_number_ && index == row_ ? number_display() :
             (settings_.fixed_seed ? std::to_string(settings_.seed) : "Random");
         default: return {};
@@ -612,7 +611,7 @@ public:
             if (direct_entry()) begin_number_edit();
             else if (advanced_) {
                 if (row_ == unsigned(AdvancedRow::back)) close_advanced();
-                else if (row_ == unsigned(AdvancedRow::reset)) reset_advanced();
+                else if (row_ == unsigned(AdvancedRow::reset)) reset_advanced(settings_);
                 else step_row(true);
             } else if (row_ == unsigned(Row::advanced)) {
                 advanced_ = true;
@@ -620,7 +619,10 @@ public:
             } else if (row_ == unsigned(Row::back)) {
                 return {ResultKind::back};
             } else if (row_ == unsigned(Row::start)) {
-                return {ResultKind::start, target().target, settings_};
+                auto launch_settings = settings_;
+                // Keep the remembered values for when Advanced Settings is enabled again.
+                if(!show_advanced_)reset_advanced(launch_settings);
+                return {ResultKind::start, target().target, launch_settings};
             } else {
                 step_row(true);
             }
@@ -692,8 +694,6 @@ private:
         case AdvancedRow::extends: return {&Settings::extends,0,10};
         case AdvancedRow::misses: return {&Settings::misses,0,255,1,10};
         case AdvancedRow::bombs_used: return {&Settings::bombs_used,0,255,1,10};
-        case AdvancedRow::point_items: return {&Settings::point_items,0,255,1,10};
-        case AdvancedRow::graze: return {&Settings::graze,0,999,1,10};
         case AdvancedRow::power_overflow: return {&Settings::power_overflow,0,42,1,5};
         default: return {};
         }
@@ -707,6 +707,8 @@ private:
             return {&Settings::performance,minimum_performance_[rank],maximum_performance_[rank]};
         }
         case Row::score: return {&Settings::score,0,max_starting_score,10,100000};
+        case Row::point_items: return {&Settings::point_items,0,255,1,10};
+        case Row::graze: return {&Settings::graze,0,999,1,10};
         case Row::seed: return {&Settings::seed,0,std::numeric_limits<std::uint32_t>::max(),1,256};
         default: return {};
         }
@@ -795,10 +797,9 @@ private:
         row_ = unsigned(Row::advanced);
     }
 
-    void reset_advanced() {
-        settings_.timedown = false;
-        settings_.continues = settings_.extends = settings_.misses = settings_.bombs_used = 0;
-        settings_.point_items = settings_.graze = settings_.power_overflow = 0;
+    static void reset_advanced(Settings& settings) {
+        settings.continues = settings.extends = settings.misses = settings.bombs_used = 0;
+        settings.power_overflow = 0;
     }
 
     static constexpr unsigned minimum_performance_[]{4, 11, 20, 22, 16};
@@ -809,7 +810,7 @@ private:
     std::uint8_t stage_ = 0;
     std::size_t target_ = 0;
     unsigned character_ = 0, normal_rank_ = 1;
-    bool extra_unlocked_ = false, advanced_ = false, editing_number_ = false, select_number_ = false;
+    bool extra_unlocked_ = false, show_advanced_ = false, advanced_ = false, editing_number_ = false, select_number_ = false;
     std::uint64_t number_ = 0;
     menu::Input held_direction_=menu::Input::left;
     std::int64_t repeat_at_=0;

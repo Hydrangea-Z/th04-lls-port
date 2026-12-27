@@ -423,37 +423,40 @@ int main() {
     require(!option_menu.options().turbo, "confirm must toggle Turbo");
     option_menu.handle(menu::Input::down);option_menu.handle(menu::Input::confirm);
     require(option_menu.visual().more_info,"More Info must toggle");
-    option_menu.handle(menu::Input::down);option_menu.handle(menu::Input::right);
-    require(option_menu.visual().hitboxes==menu::Hitboxes::focus,"Hitboxes must cycle through Focus");
+    option_menu.handle(menu::Input::down);
+    require(option_menu.visual().hitboxes==menu::Hitboxes::focus,"Hitboxes must default to On Focus");
+    option_menu.handle(menu::Input::left);
+    require(option_menu.visual().hitboxes==menu::Hitboxes::off,"Hitboxes must support Off");
     option_menu.handle(menu::Input::right);
-    require(option_menu.visual().hitboxes==menu::Hitboxes::all,"Hitboxes must cycle through All");
-    option_menu.handle(menu::Input::down);option_menu.handle(menu::Input::right);
-    require(option_menu.visual().show_graze && option_menu.visual().hitboxes==menu::Hitboxes::all,
-        "Show Graze must not change the hitbox mode");
+    option_menu.handle(menu::Input::right);
+    require(option_menu.visual().hitboxes==menu::Hitboxes::off,"Hitboxes must cycle between Off and On Focus");
+    auto from_file=option_menu.visual();
+    from_file.hitboxes=menu::Hitboxes::all;
+    option_menu.set_visual(from_file);
+    require(option_menu.visual().hitboxes==menu::Hitboxes::all,"File-only All was not retained");
+    option_menu.handle(menu::Input::left);
+    require(option_menu.visual().hitboxes==menu::Hitboxes::focus,"Left must exit All to On Focus");
+    option_menu.set_visual(from_file);
+    option_menu.handle(menu::Input::right);
+    require(option_menu.visual().hitboxes==menu::Hitboxes::off,"Right must exit All to Off");
     option_menu.handle(menu::Input::down);option_menu.handle(menu::Input::right);
     require(option_menu.visual().display==menu::Display::borderless,"Display must support borderless");
     option_menu.handle(menu::Input::right);
     require(option_menu.visual().display==menu::Display::exclusive,"Display must support exclusive");
     option_menu.handle(menu::Input::down);
+    require(option_menu.selection()==unsigned(menu::OptionChoice::reset) && unsigned(menu::OptionChoice::count)==12,
+        "Reset must follow Display Mode in the 12-row menu");
+    auto custom=option_menu.visual();
+    require(custom.smooth_motion && custom.enhanced_input && !custom.vsync,"Incorrect presentation or input defaults");
+    custom.vsync=true;custom.smooth_motion=false;custom.enhanced_input=false;
+    custom.show_graze=true;custom.show_stage_intro=false;custom.hitbox_center_dot=true;custom.practice_advanced=true;
+    option_menu.set_visual(custom);
     option_menu.handle(menu::Input::confirm);
-    require(!option_menu.visual().show_stage_intro,"Stage Intro must toggle independently");
-    option_menu.handle(menu::Input::down);
-    option_menu.handle(menu::Input::confirm);
-    require(option_menu.visual().vsync && !option_menu.visual().show_stage_intro,"VSync must toggle independently");
-#ifdef _WIN32
-    option_menu.handle(menu::Input::down);
-    option_menu.handle(menu::Input::confirm);
-    require(option_menu.visual().smooth_motion && option_menu.visual().vsync,
-        "Smooth Motion must toggle independently of VSync");
-#endif
-    option_menu.handle(menu::Input::down);
-    require(option_menu.selection()==unsigned(menu::OptionChoice::input_mode) &&
-        !option_menu.visual().enhanced_input,"Original input must be the default");
-    option_menu.handle(menu::Input::confirm);
-    require(option_menu.visual().enhanced_input,"Input Mode must switch to Enhanced");
-    option_menu.handle(menu::Input::down);
-    option_menu.handle(menu::Input::confirm);
-    require(option_menu.visual()==menu::VisualOptions{},"Reset must restore display and input options");
+    auto expected_visual=menu::VisualOptions{};
+    expected_visual.vsync=true;expected_visual.smooth_motion=false;expected_visual.enhanced_input=false;
+    expected_visual.show_graze=true;expected_visual.show_stage_intro=false;
+    expected_visual.hitbox_center_dot=true;expected_visual.practice_advanced=true;
+    require(option_menu.visual()==expected_visual,"Reset must preserve file-only settings");
     require(option_menu.options() == menu::Options{}, "Reset defaults mismatch");
     option_menu.handle(menu::Input::down);
     option_menu.handle(menu::Input::confirm);
