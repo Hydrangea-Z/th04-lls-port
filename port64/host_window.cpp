@@ -31,6 +31,15 @@ std::int64_t Schedule::resync(std::int64_t now,unsigned slowdown){
     if(steps_!=catchup_limit || now<next_)return 0;
     const auto discarded=now-next_+1;next_=now+period_ns*slowdown;return discarded;
 }
+void DisplaySchedule::reset(std::int64_t now,unsigned hz) {
+    period_=hz ? (1'000'000'000ll+hz/2)/hz : 0;
+    next_=now;
+}
+bool DisplaySchedule::consume(std::int64_t now) {
+    if(!active() || now<next_)return false;
+    next_+=((now-next_)/period_+1)*period_;
+    return true;
+}
 Input input(const Keys& k,bool focused){
     if(!focused)return {};
     return {std::uint16_t(((k.up||k.keypad_up) ? 1 : 0)|((k.down||k.keypad_down) ? 2 : 0)|
@@ -99,13 +108,91 @@ void Keyboard::set_key(unsigned i,bool down) {
         0x43,0x4b,0x46,0x48,0x1c,0x70,0x13}};
     if(held_.at(i)!=down) {device_.key({std::uint16_t(i+1),scans.at(i)},down,time_);held_[i]=down;}
 }
-void Keyboard::key(HostKey key,bool down,std::int64_t now) {
+namespace {
+constexpr std::uint8_t direction(HostKey key) {
+    switch(key) {
+    case HostKey::up: case HostKey::keypad_up: return 1;
+    case HostKey::down: case HostKey::keypad_down: return 2;
+    case HostKey::left: case HostKey::keypad_left: return 4;
+    case HostKey::right: case HostKey::keypad_right: return 8;
+    case HostKey::up_left: return 1|4;
+    case HostKey::up_right: return 1|8;
+    case HostKey::down_left: return 2|4;
+    case HostKey::down_right: return 2|8;
+    default: return 0;
+    }
+}
+constexpr std::array<std::uint8_t,2> axis_masks{3,12};
+}
+
+std::array<std::uint8_t,2> Keyboard::held_directions() const {
+    std::array<std::uint8_t,2> directions{};
+    std::array<std::uint64_t,2> newest{};
+    for(unsigned i=0;i<held_.size();++i) {
+        if(!held_[i])continue;
+        for(unsigned axis=0;axis<directions.size();++axis) {
+            const auto value=direction(HostKey(i))&axis_masks[axis];
+            if(value && direction_order_[i]>newest[axis]) {
+                newest[axis]=direction_order_[i];
+                directions[axis]=std::uint8_t(value);
+            }
+        }
+    }
+    return directions;
+}
+
+void Keyboard::key(HostKey key,bool down,std::int64_t now,bool buffer_gameplay) {
     if(unsigned(key)>=held_.size())throw std::out_of_range("invalid host key identity");
-    advance(now);if(focused_)set_key(unsigned(key),down);
+    advance(now);
+    if(!focused_ || held_[unsigned(key)]==down)return;
+    if(down && direction(key)) {
+        if(buffer_gameplay) {
+            const auto prior=held_directions();
+            for(unsigned axis=0;axis<prior.size();++axis) {
+                const auto value=std::uint8_t(direction(key)&axis_masks[axis]);
+                auto& presses=direction_presses_[axis];
+                // Keep reversals in order and cap the backlog after a long host stall.
+                if(value && value!=prior[axis] && presses.size()<4)presses.push_back(value);
+            }
+        }
+        direction_order_[unsigned(key)]=++last_direction_;
+    }
+    if(down && buffer_gameplay) {
+        const auto held=keys();
+        if((key==HostKey::shot || key==HostKey::space) && !held.shot && !held.space)button_presses_|=0x20;
+        if(key==HostKey::bomb)button_presses_|=0x10;
+    }
+    set_key(unsigned(key),down);
 }
 void Keyboard::focus(bool focused,std::int64_t now) {
     advance(now);focused_=focused;
-    if(!focused)for(unsigned i=0;i<held_.size();++i)set_key(i,false);
+    if(!focused) {
+        clear_gameplay_presses();
+        for(unsigned i=0;i<held_.size();++i)set_key(i,false);
+    }
+}
+void Keyboard::clear_gameplay_presses() {
+    for(auto& presses:direction_presses_)presses.clear();
+    button_presses_=0;
+}
+pc98_input::Snapshot Keyboard::gameplay_input(bool focused) {
+    if(!focused || !focused_) {
+        clear_gameplay_presses();
+        return {};
+    }
+    auto directions=held_directions();
+    for(unsigned axis=0;axis<directions.size();++axis) {
+        auto& presses=direction_presses_[axis];
+        if(!presses.empty()) {
+            directions[axis]=presses.front();
+            presses.pop_front();
+        }
+    }
+    const auto held=keys();
+    const auto actions=directions[0]|directions[1]|button_presses_|
+        ((held.shot || held.space) ? 0x20 : 0)|(held.bomb ? 0x10 : 0);
+    button_presses_=0;
+    return {std::uint16_t(actions),held.shift||held.right_shift};
 }
 Keys Keyboard::keys() const {
     return {held_[0],held_[1],held_[2],held_[3],held_[4],held_[5],held_[6],held_[7],held_[8],held_[9],
@@ -177,6 +264,9 @@ void Trace::input_poll(std::uint64_t seq,std::int64_t begin,std::int64_t end,
         <<unsigned(sample.physical.joystick_pins)<<' '<<sample.before.actions<<' '<<sample.before.shift<<' '
         <<sample.after.actions<<' '<<sample.after.shift<<' '<<focused<<' '<<s.scene<<' '<<s.program<<' '
         <<s.generation<<' '<<s.frame<<' '<<s.stage<<'\n';input_stream_.flush();
+}
+void Trace::interpolated_present(std::uint64_t seq,double progress) {
+    if(enabled_)stream_<<"S "<<seq<<' '<<progress<<'\n';
 }
 void Trace::present(std::uint64_t seq,std::int64_t begin,std::int64_t end,bool updated){
     if(!enabled_)return;

@@ -440,9 +440,20 @@ int main() {
     option_menu.handle(menu::Input::down);
     option_menu.handle(menu::Input::confirm);
     require(option_menu.visual().vsync && !option_menu.visual().show_stage_intro,"VSync must toggle independently");
+#ifdef _WIN32
     option_menu.handle(menu::Input::down);
     option_menu.handle(menu::Input::confirm);
-    require(option_menu.visual()==menu::VisualOptions{},"Reset must clear native display options");
+    require(option_menu.visual().smooth_motion && option_menu.visual().vsync,
+        "Smooth Motion must toggle independently of VSync");
+#endif
+    option_menu.handle(menu::Input::down);
+    require(option_menu.selection()==unsigned(menu::OptionChoice::input_mode) &&
+        !option_menu.visual().enhanced_input,"Original input must be the default");
+    option_menu.handle(menu::Input::confirm);
+    require(option_menu.visual().enhanced_input,"Input Mode must switch to Enhanced");
+    option_menu.handle(menu::Input::down);
+    option_menu.handle(menu::Input::confirm);
+    require(option_menu.visual()==menu::VisualOptions{},"Reset must restore display and input options");
     require(option_menu.options() == menu::Options{}, "Reset defaults mismatch");
     option_menu.handle(menu::Input::down);
     option_menu.handle(menu::Input::confirm);

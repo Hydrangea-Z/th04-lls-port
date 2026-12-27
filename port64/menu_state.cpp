@@ -85,6 +85,10 @@ void State::change_option(int direction) {
     case OptionChoice::show_graze: visual_.show_graze=!visual_.show_graze;break;
     case OptionChoice::stage_intro: visual_.show_stage_intro=!visual_.show_stage_intro;break;
     case OptionChoice::vsync: visual_.vsync=!visual_.vsync;break;
+#ifdef _WIN32
+    case OptionChoice::smooth_motion: visual_.smooth_motion=!visual_.smooth_motion;break;
+#endif
+    case OptionChoice::input_mode: visual_.enhanced_input=!visual_.enhanced_input;break;
     case OptionChoice::display:
         visual_.display=Display((unsigned(visual_.display)+(direction>0 ? 1 : 2))%3);break;
     case OptionChoice::reset:

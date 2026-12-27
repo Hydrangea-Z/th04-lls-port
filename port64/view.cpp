@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cmath>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -73,6 +74,8 @@ namespace host_joystick = th04::portable::host_joystick;
 namespace stage = th04::portable::stage;
 namespace shot = th04::portable::shot;
 namespace bullet = th04::portable::bullet;
+namespace item = th04::portable::item;
+namespace motion = th04::portable::motion;
 namespace spark = th04::portable::spark;
 namespace gather = th04::portable::gather;
 namespace orange = th04::portable::orange;
@@ -107,7 +110,7 @@ constexpr int label_height = 16;
 constexpr int cursor_width = 32;
 constexpr int menu_top = 216;
 constexpr int command_height = 20;
-constexpr int option_height = 16;
+constexpr int option_height = 15;
 constexpr int command_left = (640 - label_width) / 2;
 constexpr int cursor_left = command_left - cursor_width / 2;
 constexpr int cursor_right = command_left + label_width - cursor_width / 2;
@@ -653,22 +656,38 @@ Frame render_options(
         case menu::OptionChoice::show_graze:
         case menu::OptionChoice::display:
         case menu::OptionChoice::stage_intro:
-        case menu::OptionChoice::vsync: {
+        case menu::OptionChoice::vsync:
+#ifdef _WIN32
+        case menu::OptionChoice::smooth_motion:
+#endif
+        {
             const auto row=menu::OptionChoice(choice);
             const char* names[]{"Off","On Focus","All"};
             const char* modes[]{"Windowed","Borderless","Exclusive"};
             const auto& v=state.visual();
-            const auto label=row==menu::OptionChoice::more_info ? "More Info" : row==menu::OptionChoice::hitboxes ? "Hitboxes" :
+#ifdef _WIN32
+            const bool smooth=row==menu::OptionChoice::smooth_motion;
+#else
+            constexpr bool smooth=false;
+#endif
+            const auto label=smooth ? "Smooth Motion" : row==menu::OptionChoice::more_info ? "More Info" : row==menu::OptionChoice::hitboxes ? "Hitboxes" :
                 row==menu::OptionChoice::show_graze ? "Show Graze" : row==menu::OptionChoice::stage_intro ? "Stage Intro" :
                 row==menu::OptionChoice::vsync ? "VSync" : "Display Mode";
-            const auto value=row==menu::OptionChoice::more_info ? (v.more_info ? "On" : "Off") :
+            const auto value=smooth ? (v.smooth_motion ? "On" : "Off") : row==menu::OptionChoice::more_info ? (v.more_info ? "On" : "Off") :
                 row==menu::OptionChoice::show_graze ? (v.show_graze ? "On" : "Off") :
                 row==menu::OptionChoice::stage_intro ? (v.show_stage_intro ? "On" : "Off") :
                 row==menu::OptionChoice::vsync ? (v.vsync ? "On" : "Off") :
                 row==menu::OptionChoice::hitboxes ? names[unsigned(v.hitboxes)] : modes[unsigned(v.display)];
-            option_text(frame,background,labels,option_left+label_width/2,top,label,color);
+            if(smooth)menu_text(frame,background,font,option_left+label_width/2,top,label,color,true);
+            else option_text(frame,background,labels,option_left+label_width/2,top,label,color);
             if(std::string_view(value)=="Off")put_monochrome(frame,background,labels,18,option_value_left,top,color);
             else option_text(frame,background,labels,option_value_left+label_width/2,top,value,color);
+            break;
+        }
+        case menu::OptionChoice::input_mode: {
+            const auto value=state.visual().enhanced_input ? "Enhanced" : "Original";
+            menu_text(frame,background,font,option_left+label_width/2,top,"Input Mode",color,true);
+            menu_text(frame,background,font,option_value_left+label_width/2,top,value,color,true);
             break;
         }
         case menu::OptionChoice::reset:
@@ -684,7 +703,7 @@ Frame render_options(
 
     const int top = option_top(state.selection());
     const bool visual_row=state.selection()>=unsigned(menu::OptionChoice::more_info) &&
-        state.selection()<=unsigned(menu::OptionChoice::vsync);
+        state.selection()<unsigned(menu::OptionChoice::reset);
     const bool two_column = state.selection() < unsigned(menu::OptionChoice::turbo) || visual_row;
     put_combined(
         frame, background, cursors, 0,
@@ -1052,9 +1071,45 @@ void put_reimu_sprite(Frame& frame,const PiImage& palette,const sprite::Sheet& s
         [&](int x,int y,std::uint8_t color) { put_indexed_pixel(frame,palette,x,y,0,0,color); });
 }
 
+// Slot history belongs to the presenter. Only interpolate an entity whose
+// motion started at the position displayed by the preceding logic step.
+struct RenderMotion {
+    std::array<std::optional<motion::Point>,bullet::pool_size> bullets{};
+    std::array<std::optional<motion::Point>,shot::pool_size> shots{};
+    std::array<std::optional<motion::Point>,item::pool_size> items{};
+
+    static bool flying(const bullet::Entity& entity) {
+        return entity.flag==1 && entity.phase<bullet::Phase::cloud_backward &&
+            entity.movement<bullet::Movement::decay;
+    }
+
+    explicit RenderMotion(const gameplay::State& state) {
+        const auto& enemy=state.bullets().snapshot();
+        for(unsigned i=0;i<bullets.size();++i)
+            if(flying(enemy.entities[i]) && (i>=bullet::pellet_count || enemy.pellet_visible[i]))
+                bullets[i]=enemy.entities[i].position.current;
+        const auto& player_shots=state.shots().snapshot().entities;
+        for(unsigned i=0;i<shots.size();++i)
+            if(player_shots[i].flag==shot::alive)shots[i]=player_shots[i].position.current;
+        const auto& drops=state.items().entities();
+        for(unsigned i=0;i<items.size();++i)
+            if(drops[i].flag==item::Flag::alive)items[i]=drops[i].position.current;
+    }
+
+    static motion::Point at(const motion::Motion& object,const std::optional<motion::Point>& prior,double progress) {
+        if(!prior || prior->x!=object.previous.x || prior->y!=object.previous.y)
+            return object.current;
+        const int dx=int(object.current.x)-prior->x,dy=int(object.current.y)-prior->y;
+        // Reject discontinuities and 16-bit wraps before converting to pixels.
+        if(std::abs(dx)>32*16 || std::abs(dy)>32*16)return object.current;
+        return {motion::Subpixel(prior->x+std::lround(dx*progress)),
+                motion::Subpixel(prior->y+std::lround(dy*progress))};
+    }
+};
+
 Frame render_main(const MainSprites& sprites, const gameplay::State& state,
                   application::Playchar playchar,std::optional<int> displayed_tone={},const Bytes* retained_background=nullptr,
-                  bool show_graze=false) {
+                  bool show_graze=false,const RenderMotion* motion_history=nullptr,double progress=1) {
     Frame frame{640, 400, std::vector<std::uint32_t>(640 * 400, 0xff000000u)};
     const bool npc_active=state.reimu_active() || state.marisa_active();
     PiImage palette=sprites.palette;
@@ -1401,8 +1456,9 @@ Frame render_main(const MainSprites& sprites, const gameplay::State& state,
         const auto pattern = static_cast<std::uint8_t>(entity.pattern+
             (entity.flag==shot::alive ? entity.age&1u : 0u));
         require_view(pattern>=28 && pattern<128,"shot references absent MIKO16 pattern");
-        put_sprite(frame,palette,sprites.items,pattern-28,
-            32+pixels(entity.position.current.x)-8,16+pixels(entity.position.current.y)-8);
+        const auto point=motion_history && entity.flag==shot::alive
+            ? RenderMotion::at(entity.position,motion_history->shots[i],progress) : entity.position.current;
+        put_sprite(frame,palette,sprites.items,pattern-28,32+pixels(point.x)-8,16+pixels(point.y)-8);
     }
     for(const auto& draw:state.player_draws()) {
         const sprite::Sheet* sheet=playchar==application::Playchar::reimu ? &sprites.reimu : &sprites.marisa;
@@ -1432,9 +1488,12 @@ Frame render_main(const MainSprites& sprites, const gameplay::State& state,
     // MAIN items_render calls the white spawn-splash dots before item sprites.
     for(const auto dot:state.items().splashes().dots())
         put_indexed_pixel(frame,palette,dot.x,dot.y,0,0,15);
-    for (const auto& entity : state.items().entities()) {
-        if (entity.flag != th04::portable::item::Flag::alive) continue;
-        const auto point = entity.position.current;
+    const auto& items=state.items().entities();
+    for(unsigned i=0;i<items.size();++i) {
+        const auto& entity=items[i];
+        if (entity.flag != item::Flag::alive) continue;
+        const auto point=motion_history
+            ? RenderMotion::at(entity.position,motion_history->items[i],progress) : entity.position.current;
         const int x = point.x >= 0 ? point.x / 16 : -((-int(point.x) + 15) / 16);
         const int y = point.y >= 0 ? point.y / 16 : -((-int(point.y) + 15) / 16);
         // 3 player + 1 death + 24 MIKO32 patterns put MIKO16 at global
@@ -1464,11 +1523,15 @@ Frame render_main(const MainSprites& sprites, const gameplay::State& state,
             rgb=0xff000000u|tint(16,218)|tint(8,195)|tint(0,255);
         }
     }
+    const auto bullet_position=[&](const bullet::Entity& entity,unsigned index) {
+        return motion_history && normal_pellets && RenderMotion::flying(entity)
+            ? RenderMotion::at(entity.position,motion_history->bullets[index],progress) : entity.position.current;
+    };
     for (unsigned index=bullet::pool_size;index;) {
         --index;const auto& b=bullets.entities[index];if (b.flag!=1) continue;
         if(index<bullet::pellet_count && normal_pellets) continue;
         frame.tint_grazed_bullet=show_graze && normal_pellets && b.phase==bullet::Phase::grazed;
-        const auto p=b.position.current;
+        const auto p=bullet_position(b,index);
         if (index<bullet::pellet_count || b.phase<=bullet::Phase::cloud_backward) {
             if (b.pattern < 20) {
                 const sprite::Sheet* raw = b.pattern < 3 ?
@@ -1502,7 +1565,7 @@ Frame render_main(const MainSprites& sprites, const gameplay::State& state,
         for(unsigned index=bullet::pellet_count;index;) {
             const auto& b=bullets.entities[--index];
             if(b.flag!=1 || !bullets.pellet_visible[index]) continue;
-            const auto p=b.position.current;
+            const auto p=bullet_position(b,index);
             const int left=28+pixels(p.x),top=12+pixels(p.y);
             frame.tint_grazed_bullet=show_graze && b.phase==bullet::Phase::grazed;
             for(const auto at:pellet_masks[pass])
@@ -1792,7 +1855,22 @@ public:
         startup_.reset();startup_renderer_.reset();setup_.reset();setup_renderer_.reset();
         score_store_=std::make_unique<score_file::HostStore>(assets_->save_directory);pending_op_scores_=false;
         if(scene=="registration")seed_registration_fixture(0,1,0);
-        else if(scene=="replay") {
+        else if(scene=="stage4-midboss") {
+            const auto visual=menu_.visual();
+            menu::Options options;
+            options.rank=3;
+            menu_=menu::State(menu_.extra_unlocked(),options,menu_.language(),visual);
+            practice_character_=application::Playchar::marisa;
+            practice_shot_=application::ShotType::b;
+            practice::Settings settings;
+            settings.lives=14;
+            settings.power=128;
+            settings.fixed_seed=true;
+            settings.seed=429;
+            start_practice({3,practice::TargetKind::midboss,5600},settings);
+            require_view(live_main(),"Stage 4 inspection fixture did not start");
+            repaint();
+        } else if(scene=="replay") {
             require_view(!assets_->save_directory.empty() && !assets_->replay_directory.empty(),
                          "Traced replay fixture requires explicit save and replay directories");
             const auto files=native_replay::list(assets_->replay_directory);
@@ -1907,6 +1985,10 @@ public:
         return live_main() && !pause_ && !pause_quit_pending_ && !dialog_scene_ && !main_->game_over() &&
             !main_->next_stage_requested() && !practice_building_ && !(practice_target_ && practice_confirm_guard_) &&
             !stage_eyecatch_active() && !replay_terminal_prompt_ && !replay_slot_picker_ && !application_.resident().demo_number;
+    }
+    bool enhanced_keyboard_active() const {
+        return menu_.visual().enhanced_input && !playback_ && live_logic_tick() &&
+            !startup_ && !ending_ && !extra_route_ && !score_route_ && !demo_fade_;
     }
     struct LogicTick {unsigned generation,frame,stage;};
     std::optional<LogicTick> sample_recording_tick(bool focused) const {
@@ -2077,6 +2159,54 @@ public:
         return s;
     }
     const Frame& frame() const { return frame_; }
+    bool can_interpolate_motion() const {
+        if(!live_logic_tick() || replay_paused_ || ending_ || extra_route_ ||
+            score_route_ || !dialog_resume_indices_.empty() || slowdown()!=1 ||
+            main_->bomb_frame().active || main_->life().miss_time ||
+            main_->life().respawn_time || main_->bullet_render_clear() || main_->bullet_render_zap())
+            return false;
+        const auto shake=main_->playfield_shift();
+        return !shake.x && !shake.y && (!playback_ || replay_step_>=replay_show_from_);
+    }
+    void advance_window(std::uint16_t held,bool shift,const pc98_input::ByteSource& source,
+                        const pc98_input::Observer& observer,bool smooth,host_window::Keyboard& keyboard,bool focused) {
+        window_render_pending_=false;
+        window_motion_.reset();
+        const auto stage=loaded_stage_;
+        const auto generation=application_.generation();
+        const bool track=smooth && can_interpolate_motion() &&
+            !(playback_ && replay_fast_ready_ && (held&shot::input_shot));
+        unsigned completed=0;
+        if(track) {
+            window_motion_.emplace(*main_);
+            completed=main_->completed_frames();
+        }
+        defer_window_render_=track;
+        const auto enhanced=enhanced_keyboard_active();
+        if(!enhanced || !focused)keyboard.clear_gameplay_presses();
+        advance_sampled(held,shift,source,true,observer,enhanced ? &keyboard : nullptr,focused);
+        if(!enhanced_keyboard_active() || generation!=application_.generation() || stage!=loaded_stage_)
+            keyboard.clear_gameplay_presses();
+        defer_window_render_=false;
+        if(track && (!can_interpolate_motion() || stage!=loaded_stage_ ||
+            generation!=application_.generation() || main_->completed_frames()!=completed+1)) {
+            window_motion_.reset();
+            if(window_render_pending_)repaint();
+            window_render_pending_=false;
+        }
+    }
+    const Frame& window_frame() {
+        if(window_render_pending_) {
+            repaint();
+            window_render_pending_=false;
+        }
+        return frame_;
+    }
+    bool has_window_motion() const {return window_motion_.has_value();}
+    std::optional<Frame> interpolated_window_frame(double progress) const {
+        if(!window_motion_ || !can_interpolate_motion() || progress>=1)return {};
+        return render(&*window_motion_,progress);
+    }
     bool live_main() const { return screen_ == Screen::main_handoff && bool(main_); }
     unsigned slowdown() const {
         if(stage_eyecatch_active())return 1;
@@ -2120,13 +2250,16 @@ public:
         } restore{input_source_,input_observer_};
         input_source_=&source;input_observer_=&observer;advance(held,shift,repaint);
     }
-    void advance_sampled(std::uint16_t held,bool shift,const pc98_input::ByteSource& source,bool repaint=true,const pc98_input::Observer& observer={}) {
+    void advance_sampled(std::uint16_t held,bool shift,const pc98_input::ByteSource& source,bool repaint=true,
+                         const pc98_input::Observer& observer={},host_window::Keyboard* keyboard=nullptr,bool focused=false) {
         require_view(bool(source) && !input_source_ && !byte_source_,"invalid frontend byte source");
         struct Restore {
             const pc98_input::ByteSource*& source;const pc98_input::Observer*& observer;
-            ~Restore(){source=nullptr;observer=nullptr;}
-        } restore{byte_source_,input_observer_};
-        byte_source_=&source;input_observer_=&observer;advance(held,shift,repaint);
+            host_window::Keyboard*& keyboard;
+            ~Restore(){source=nullptr;observer=nullptr;keyboard=nullptr;}
+        } restore{byte_source_,input_observer_,enhanced_keyboard_};
+        byte_source_=&source;input_observer_=&observer;enhanced_keyboard_=keyboard;keyboard_focused_=focused;
+        advance(held,shift,repaint);
     }
     pc98_input::Snapshot sampled_input() const {return input_latch_.snapshot();}
     void advance(std::uint16_t held,bool shift,bool repaint=true) {
@@ -2658,7 +2791,10 @@ private:
                 pause_quit_pending_=false;restore_fresh_op();
             }
             advance_tail(pause_remaining,held_input);
-            if (repaint) frame_ = render();
+            if(repaint) {
+                window_render_pending_=defer_window_render_ && can_interpolate_motion();
+                if(!window_render_pending_)frame_=render();
+            }
             if(!practice_building_ && (host_timing_ || playback_) && main_ && main_->frames()!=before) {
                 const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-host_start).count();
                 const auto refreshes=playback_ ? playback_->steps[replay_step_].host_refreshes :
@@ -3322,7 +3458,7 @@ private:
         }
     }
     bool sampled_main() const {return input_source_ || byte_source_ || playback_;}
-    pc98_input::Snapshot poll_main(pc98_input::Operation operation) {
+    pc98_input::Snapshot poll_main(pc98_input::Operation operation,bool gameplay_sense=false) {
         require_view(sampled_main(),"MAIN input source missing");
         if(playback_ && !practice_building_) {
             const auto& polls=playback_->steps.at(replay_step_).polls;
@@ -3336,6 +3472,17 @@ private:
         else {
             sample=(*input_source_)(operation);
             if(operation==pc98_input::Operation::reset)input_latch_.reset_sense(sample);else input_latch_.sense(sample);
+        }
+        if(operation==pc98_input::Operation::reset)joystick_latch_=0;
+        if(sample.joystick_enabled)joystick_latch_|=std::uint16_t((~sample.joystick_pins)&0x3f);
+        if(gameplay_sense && enhanced_keyboard_ && enhanced_keyboard_active()) {
+            const auto keyboard=enhanced_keyboard_->gameplay_input(keyboard_focused_);
+            constexpr auto gameplay_actions=player::movement_mask|0x30;
+            auto joystick=joystick_latch_;
+            // Give keyboard movement precedence when the stick also drives that axis.
+            if(keyboard.actions&3)joystick&=~3u;
+            if(keyboard.actions&12)joystick&=~12u;
+            input_latch_.replace_actions(gameplay_actions,{std::uint16_t(keyboard.actions|joystick),keyboard.shift});
         }
         const auto after=input_latch_.snapshot();
         if(recording_ && !recording_->steps.empty()) {
@@ -3352,7 +3499,7 @@ private:
            main_->next_stage_requested() || main_->good_ending_requested() || main_->bad_ending_requested() ||
            main_->score_registration_requested() || main_->extra_ending_requested())return;
         if(!input_initialized_){poll_main(pc98_input::Operation::reset);input_initialized_=true;}
-        poll_main(pc98_input::Operation::sense);input_loop_active_=true;
+        poll_main(pc98_input::Operation::sense,true);input_loop_active_=true;
     }
     void update_main(std::uint16_t held,bool shift,th04::portable::motion::Subpixel delta) {
         main_->capture_contacts(menu_.visual().hitboxes==menu::Hitboxes::all && !application_.resident().demo_number);
@@ -3796,11 +3943,12 @@ private:
     void finish_extra_dialog_resources() {
         apply_extra_dialog_resources(extra_dialog_resources_.finish(unsigned(application_.resident().playchar)));
     }
-    Frame render_live_main(std::optional<int> tone={},bool visual_aids=false) const {
+    Frame render_live_main(std::optional<int> tone={},bool visual_aids=false,
+                           const RenderMotion* motion_history=nullptr,double progress=1) const {
         const auto* retained=!dialog_resume_indices_.empty() && main_->frames()==dialog_resume_frame_
             ? &dialog_resume_indices_ : nullptr;
         const bool show_graze=visual_aids && menu_.visual().show_graze && !application_.resident().demo_number;
-        return render_main(*sprites_,*main_,application_.resident().playchar,tone,retained,show_graze);
+        return render_main(*sprites_,*main_,application_.resident().playchar,tone,retained,show_graze,motion_history,progress);
     }
     void begin_dialog(bool post,const Frame* front=nullptr) {
         if(loaded_stage_==6)
@@ -3940,8 +4088,11 @@ private:
             (visual.hitboxes==menu::Hitboxes::focus && main_->focused_shot()))) {
             const Point p=main_->player().position().current;
             const int x=32+floor16(p.x),y=16+floor16(p.y);
-            for(int i=-2;i<=2;++i){pixel(x+i,y,0xffff5070);pixel(x,y+i,0xffff5070);}
-            pixel(x,y,0xffffffff);
+            for(int dy=-4;dy<=4;++dy)for(int dx=-4;dx<=4;++dx) {
+                const int distance=std::abs(dx)+std::abs(dy);
+                if(distance<=4)
+                    pixel(x+dx,y+dy,distance==4 ? 0xff0a0a18 : distance<=1 ? 0xffff2b6f : 0xffffffff);
+            }
         }
         const bool boss=main_->boss_active();
         const bool mid=!boss && main_->midboss_state().active;
@@ -4057,7 +4208,7 @@ private:
     }
     enum class Screen { menu, selection, main_handoff, maine,ranking,music,demo_start,demo_end,setup,startup,practice_setup,practice_result };
 
-    Frame render() const {
+    Frame render(const RenderMotion* motion_history=nullptr,double progress=1) const {
         switch (screen_) {
         case Screen::practice_setup:return render_practice();
         case Screen::practice_result:
@@ -4265,7 +4416,7 @@ private:
             }
             if(dialog_scene_) { auto frame=dialog_scene_->render();put_main_text(frame,*sprites_,*main_,application_.resident().demo_number,text_blink_visible());return frame; }
             if(main_) {
-                auto frame=render_live_main({},true);
+                auto frame=render_live_main({},true,motion_history,progress);
                 put_main_text(frame,*sprites_,*main_,application_.resident().demo_number,text_blink_visible(),menu_.visual().show_stage_intro);
                 render_visual_aids(frame);
                 return frame;
@@ -4321,6 +4472,9 @@ private:
     const pc98_input::SampleSource* input_source_=nullptr;
     const pc98_input::ByteSource* byte_source_=nullptr;
     const pc98_input::Observer* input_observer_=nullptr;
+    host_window::Keyboard* enhanced_keyboard_=nullptr;
+    bool keyboard_focused_=false;
+    std::uint16_t joystick_latch_=0;
     pc98_input::Latch input_latch_;
     bool input_initialized_=false,input_loop_active_=false;
     const MainAssets* assets_=nullptr;
@@ -4413,6 +4567,8 @@ private:
     std::unique_ptr<DialogScene> dialog_scene_;
     bool diagnostic_=false,post_started_=false,post_finished_=false;
     Frame frame_;
+    std::optional<RenderMotion> window_motion_;
+    bool defer_window_render_=false,window_render_pending_=false;
 };
 
 // Both windows use these edges for menus. MAIN samples raw levels separately
@@ -4452,6 +4608,14 @@ bool joystick_menu(FrontEnd& front,const host_joystick::Joystick& joystick) {
 #include "startup_frontend_checks.inl"
 
 #ifdef _WIN32
+
+RECT game_viewport(LONG width,LONG height,LONG source_width,LONG source_height) {
+    const bool fit_width=std::int64_t(width)*source_height<=std::int64_t(height)*source_width;
+    const LONG w=fit_width ? width : LONG(std::int64_t(height)*source_width/source_height);
+    const LONG h=fit_width ? LONG(std::int64_t(width)*source_height/source_width) : height;
+    const LONG x=(width-w)/2,y=(height-h)/2;
+    return {x,y,x+w,y+h};
+}
 
 // GDI remains the unsynchronized windowed fallback. D3D9 owns the swap
 // chain for exclusive mode and for synchronized windowed presentation.
@@ -4509,10 +4673,9 @@ struct D3DPresenter {
         if(FAILED(device->UpdateSurface(upload,nullptr,image,nullptr)))return Result::failed;
         IDirect3DSurface9* back=nullptr;
         if(FAILED(chain->GetBackBuffer(0,D3DBACKBUFFER_TYPE_MONO,&back)))return Result::failed;
-        const auto scale=std::min(double(width)/640,double(height)/400);
-        const LONG w=LONG(640*scale),h=LONG(400*scale),x=(LONG(width)-w)/2,y=(LONG(height)-h)/2;
-        const RECT dest{x,y,x+w,y+h};
-        if(x || y || w!=LONG(width) || h!=LONG(height))device->ColorFill(back,nullptr,0xff000000u);
+        const auto dest=game_viewport(LONG(width),LONG(height),640,400);
+        if(dest.left || dest.top || dest.right!=LONG(width) || dest.bottom!=LONG(height))
+            device->ColorFill(back,nullptr,0xff000000u);
         const auto copied=device->StretchRect(image,nullptr,back,&dest,D3DTEXF_NONE);
         back->Release();
         if(FAILED(copied))return Result::failed;
@@ -4526,6 +4689,11 @@ struct Win32Title {
     host_window::Trace trace;
     FrontEnd front_end;
     host_window::Schedule schedule{host_window::now_ns()};
+    host_window::DisplaySchedule display_schedule;
+    HMONITOR display_monitor=nullptr;
+    std::int64_t motion_start=0;
+    unsigned refresh_hz=0;
+    bool refresh_changed=true;
     host_window::Keyboard keyboard{host_window::now_ns(),host_window::Keyboard::available_cpu};
     host_joystick::Joystick joystick{host_joystick::platform_device()};
     D3DPresenter presenter;
@@ -4533,6 +4701,32 @@ struct Win32Title {
     bool vsync=false;
     bool accelerated() const {return display==menu::Display::exclusive || vsync;}
     bool open_presenter(HWND window) {return presenter.open(window,display==menu::Display::exclusive,vsync);}
+
+    void update_display_schedule(HWND window) {
+        const auto monitor=MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST);
+        if(refresh_changed || monitor!=display_monitor) {
+            display_monitor=monitor;
+            refresh_changed=false;
+            MONITORINFOEXW info{};
+            info.cbSize=sizeof(info);
+            DEVMODEW mode{};
+            mode.dmSize=sizeof(mode);
+            refresh_hz=GetMonitorInfoW(monitor,&info) &&
+                EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode) ? mode.dmDisplayFrequency : 0;
+            display_schedule.reset(0,0);
+        }
+        const bool enabled=front_end.menu_state().visual().smooth_motion && !IsIconic(window) &&
+            std::int64_t(refresh_hz)*host_window::period_ns>1'000'000'000;
+        if(enabled!=display_schedule.active())
+            display_schedule.reset(host_window::now_ns(),enabled ? refresh_hz : 0);
+    }
+    std::int64_t next_wake() const {
+        return display_schedule.active() && front_end.has_window_motion()
+            ? std::min(schedule.next(),display_schedule.next()) : schedule.next();
+    }
+    double motion_progress(std::int64_t now) const {
+        return std::clamp(double(now-motion_start)/double(host_window::period_ns),0.0,1.0);
+    }
     WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
     LONG_PTR windowed_style=0;
     bool switching=false, replay_probe=false, present_retry_used=false;
@@ -4579,6 +4773,7 @@ struct Win32Title {
             position(menu::Display::windowed);display=menu::Display::windowed;vsync=false;
         }
         switching=false;
+        refresh_changed=true;
         present_retry_used=false;
         KillTimer(window,present_retry_timer);
         InvalidateRect(window,nullptr,FALSE);
@@ -4655,7 +4850,8 @@ LRESULT CALLBACK title_window_proc(
                  message==WM_SYSKEYDOWN || message==WM_SYSKEYUP)) {
         const auto key=win32_host_key(wparam,lparam);
         if(key!=host_window::HostKey::count)
-            title->keyboard.key(key,message==WM_KEYDOWN || message==WM_SYSKEYDOWN,host_window::now_ns());
+            title->keyboard.key(key,message==WM_KEYDOWN || message==WM_SYSKEYDOWN,host_window::now_ns(),
+                title->front_end.enhanced_keyboard_active() && !IsIconic(window));
     }
     if(title && (message==WM_SETFOCUS || message==WM_KILLFOCUS)) {
         title->keyboard.focus(message==WM_SETFOCUS,host_window::now_ns());
@@ -4667,6 +4863,12 @@ LRESULT CALLBACK title_window_proc(
         if(wparam==VK_RIGHT)title->front_end.practice_release_repeat(menu::Input::right);
     }
     switch (message) {
+    case WM_DISPLAYCHANGE:
+        if(title)title->refresh_changed=true;
+        break;
+    case WM_SIZE:
+        if(title && wparam!=SIZE_MINIMIZED)InvalidateRect(window,nullptr,FALSE);
+        break;
     case WM_TIMER:
         if(wparam==Win32Title::present_retry_timer) {
             KillTimer(window,Win32Title::present_retry_timer);
@@ -4674,19 +4876,27 @@ LRESULT CALLBACK title_window_proc(
             return 0;
         }
         if (title && !title->switching) {
+            const bool monitor_changed=MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST)!=title->display_monitor;
+            const bool refresh_changed=title->refresh_changed;
+            title->update_display_schedule(window);
             if(title->accelerated() && !IsIconic(window)) {
                 RECT client{};GetClientRect(window,&client);
                 const bool resized=title->display!=menu::Display::exclusive && client.right>0 && client.bottom>0 &&
                     (UINT(client.right)!=title->presenter.width || UINT(client.bottom)!=title->presenter.height);
-                if((resized || (title->presenter.needs_reopen() && GetForegroundWindow()==window)) &&
+                if((resized || monitor_changed || refresh_changed ||
+                    (title->presenter.needs_reopen() && GetForegroundWindow()==window)) &&
                     !title->open_presenter(window)) {
                     title->set_display(window,menu::Display::windowed,false);
                     title->front_end.restore_windowed_display();
                 }
             }
             const auto now = host_window::now_ns();
-            title->schedule.wake();bool dirty=title->front_end.observe_text_time(now);
-            dirty|=title->front_end.practice_repeat(now,GetForegroundWindow()==window);
+            title->schedule.wake();
+            bool dirty=false;
+            if(title->schedule.due(now)) {
+                dirty=title->front_end.observe_text_time(now);
+                dirty|=title->front_end.practice_repeat(now,GetForegroundWindow()==window);
+            }
             while(title->schedule.due(now)) {
                 const bool active=GetForegroundWindow()==window;
                 title->joystick.update(active);
@@ -4708,7 +4918,10 @@ LRESULT CALLBACK title_window_proc(
                 const auto logic=title->front_end.sample_recording_tick(active && !IsIconic(window));
                 const auto begin=title->trace ? host_window::now_ns() : 0;
                 const bool was_animated=title->front_end.animated();
-                title->front_end.advance_sampled(in.held,in.shift,source,true,title->trace ? observer : pc98_input::Observer{});
+                title->front_end.advance_window(in.held,in.shift,source,
+                    title->trace ? observer : pc98_input::Observer{},title->display_schedule.active(),
+                    title->keyboard,active && !IsIconic(window));
+                title->motion_start=deadline;
                 const auto end=(title->trace || logic) ? host_window::now_ns() : 0;
                 title->front_end.record_host_logic(logic,end,before);
                 dirty|=was_animated || title->front_end.animated();
@@ -4722,7 +4935,9 @@ LRESULT CALLBACK title_window_proc(
                 require_view(title->front_end.replay_status()=="Playback complete","Traced replay failed to finish");
                 DestroyWindow(window);return 0;
             }
-            if (dirty) {
+            const auto display_due=title->display_schedule.consume(host_window::now_ns());
+            const bool interpolating=title->display_schedule.active() && title->front_end.has_window_motion();
+            if(interpolating ? display_due : dirty) {
                 title->present_retry_used=false;
                 InvalidateRect(window,nullptr,FALSE);
             }
@@ -4768,34 +4983,47 @@ LRESULT CALLBACK title_window_proc(
             GetClientRect(window, &client);
             BITMAPINFO info{};
             info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            const Frame& frame = title->front_end.frame();
+            const double progress=title->display_schedule.active() && !IsIconic(window) && !title->switching
+                ? title->motion_progress(host_window::now_ns()) : 1.0;
+            const auto motion_frame=title->front_end.interpolated_window_frame(progress);
+            const Frame& frame=motion_frame ? *motion_frame : title->front_end.window_frame();
             info.bmiHeader.biWidth = LONG(frame.width);
             info.bmiHeader.biHeight = -LONG(frame.height);
             info.bmiHeader.biPlanes = 1;
             info.bmiHeader.biBitCount = 32;
             info.bmiHeader.biCompression = BI_RGB;
-            bool presented=false;
+            bool presented=false, retry=false;
             if(!title->switching && !IsIconic(window) && title->accelerated()) {
                 using Result=D3DPresenter::PresentResult;
                 const auto result=title->presenter.present(frame);
                 presented=result==Result::shown;
-                // One deferred repaint for a busy static screen or frame. A
-                // newer frame replaces the pending one; no spin or frame queue.
-                if(result==Result::busy && !title->present_retry_used)
-                    title->present_retry_used=SetTimer(window,Win32Title::present_retry_timer,10,nullptr)!=0;
-                else if(presented)KillTimer(window,Win32Title::present_retry_timer);
-            } else if(!title->switching && frame.width && frame.height && client.right>0 && client.bottom>0) {
-                const auto scale=std::min(double(client.right)/frame.width,double(client.bottom)/frame.height);
-                const int w=int(scale*frame.width),h=int(scale*frame.height);
-                const int x=(client.right-w)/2,y=(client.bottom-h)/2;
-                if(x || y || w!=client.right || h!=client.bottom)FillRect(dc,&client,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-                SetStretchBltMode(dc,COLORONCOLOR);
-                const int lines=StretchDIBits(dc,x,y,w,h,0,0,int(frame.width),int(frame.height),
-                    frame.pixels.data(),&info,DIB_RGB_COLORS,SRCCOPY);
-                presented=lines!=0 && lines!=GDI_ERROR;
+                retry=result==Result::busy;
+            } else if(!title->switching && !IsIconic(window) && frame.width && frame.height && client.right>0 && client.bottom>0) {
+                const auto dest=game_viewport(client.right,client.bottom,LONG(frame.width),LONG(frame.height));
+                const RECT bars[]={{0,0,client.right,dest.top},
+                    {0,dest.bottom,client.right,client.bottom},
+                    {0,dest.top,dest.left,dest.bottom},
+                    {dest.right,dest.top,client.right,dest.bottom}};
+                const auto black=static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+                for(const auto& bar:bars)if(!IsRectEmpty(&bar))FillRect(dc,&bar,black);
+                if(!IsRectEmpty(&dest) && RectVisible(dc,&dest)) {
+                    SetStretchBltMode(dc,COLORONCOLOR);
+                    const int lines=StretchDIBits(dc,dest.left,dest.top,dest.right-dest.left,dest.bottom-dest.top,
+                        0,0,int(frame.width),int(frame.height),frame.pixels.data(),&info,DIB_RGB_COLORS,SRCCOPY);
+                    presented=lines!=0 && lines!=int(GDI_ERROR);
+                    retry=!presented;
+                }
             }
             EndPaint(window, &paint);
-            if(title->trace)title->trace.present(title->schedule.total(),begin,host_window::now_ns(),presented);
+            // Retry the latest visible frame once. A new logical frame can
+            // schedule its own retry if the presenter is still unavailable.
+            if(retry && !motion_frame && !title->present_retry_used)
+                title->present_retry_used=SetTimer(window,Win32Title::present_retry_timer,10,nullptr)!=0;
+            else if(presented)KillTimer(window,Win32Title::present_retry_timer);
+            if(title->trace) {
+                if(motion_frame)title->trace.interpolated_present(title->schedule.total(),progress);
+                title->trace.present(title->schedule.total(),begin,host_window::now_ns(),presented);
+            }
             return 0;
         }
         break;
@@ -4875,7 +5103,7 @@ void show_window(
     // Do not start the window by catching up those unplayable milliseconds.
     title.schedule=host_window::Schedule(host_window::now_ns());
     host_window::FrameTimer frame_timer;
-    bool precise=frame_timer.arm(title.schedule.next());
+    bool precise=frame_timer.arm(title.next_wake());
     if(!precise)require_view(SetTimer(window,1,4,nullptr)!=0,"cannot create MAIN frame timer");
     MSG message{};
     bool running=true;
@@ -4893,7 +5121,7 @@ void show_window(
         require_view(wake!=WAIT_FAILED,"Win32 frame wait failed");
         if(wake==WAIT_OBJECT_0) {
             SendMessageW(window,WM_TIMER,1,0);
-            if(!frame_timer.arm(title.schedule.next())) {
+            if(!frame_timer.arm(title.next_wake())) {
                 precise=false;
                 require_view(SetTimer(window,1,4,nullptr)!=0,"cannot restore MAIN frame timer");
             }
@@ -5025,7 +5253,8 @@ void show_window(
             if(event.type==SDL_KEYDOWN || event.type==SDL_KEYUP) {
                 const auto key=physical_key(event.key.keysym.scancode);
                 if(key!=host_window::HostKey::count)
-                    keyboard.key(key,event.type==SDL_KEYDOWN,host_window::now_ns());
+                    keyboard.key(key,event.type==SDL_KEYDOWN,host_window::now_ns(),
+                        front_end.enhanced_keyboard_active() && !(SDL_GetWindowFlags(window)&SDL_WINDOW_MINIMIZED));
             }
             if (event.type != SDL_KEYDOWN || event.key.repeat) continue;
             const auto digit_key=event.key.keysym.sym;
@@ -5091,7 +5320,9 @@ void show_window(
             const auto before=front_end.slowdown();const auto deadline=schedule.next();
             const auto logic=front_end.sample_recording_tick(focused && !(SDL_GetWindowFlags(window)&SDL_WINDOW_MINIMIZED));
             const auto begin=trace ? host_window::now_ns() : 0;
-            const bool was_animated=front_end.animated();front_end.advance_sampled(in.held,in.shift,source,true,trace ? observer : pc98_input::Observer{});
+            const bool was_animated=front_end.animated();
+            front_end.advance_window(in.held,in.shift,source,trace ? observer : pc98_input::Observer{},false,
+                keyboard,focused && !(SDL_GetWindowFlags(window)&SDL_WINDOW_MINIMIZED));
             const auto end=(trace || logic) ? host_window::now_ns() : 0;
             front_end.record_host_logic(logic,end,before);
             dirty|=was_animated || front_end.animated();schedule.completed(front_end.slowdown());
@@ -5337,19 +5568,40 @@ void run_title(
             require_view(scene.menu_state().selection()==unsigned(menu::OptionChoice::vsync),"VSync menu row not reachable");
             scene.input(Input::confirm);
             require_view(attempts==4 && scene.menu_state().visual().vsync,"VSync did not reach the display backend");
+#ifdef _WIN32
+            scene.input(Input::down);
+            require_view(scene.menu_state().selection()==unsigned(menu::OptionChoice::smooth_motion) &&
+                !scene.menu_state().visual().smooth_motion,"Legacy visual settings changed the Smooth Motion default");
+            scene.input(Input::confirm);
+            require_view(scene.menu_state().visual().smooth_motion && attempts==4,
+                "Smooth Motion must toggle without resetting the presenter");
+#endif
+            scene.input(Input::down);
+            require_view(scene.menu_state().selection()==unsigned(menu::OptionChoice::input_mode) &&
+                !scene.menu_state().visual().enhanced_input,"Legacy visual settings changed the input default");
+            scene.input(Input::confirm);
+            require_view(scene.menu_state().visual().enhanced_input && attempts==4,
+                "Enhanced keyboard input reset the presenter");
             write_bmp((out/"visual-options.bmp").string(),scene.frame());
+            const auto expected=scene.menu_state().visual();
             scene.input(Input::cancel);
             cfg::HostStore reload(visual_assets.save_directory);
-            require_view(reload.visual()==menu::VisualOptions{true,menu::Hitboxes::focus,menu::Display::windowed,true,true,true},"visual options did not persist");
+            require_view(reload.visual()==expected,"visual options did not persist");
             while(scene.menu_state().selection())scene.input(Input::down);
             scene.input(Input::confirm);scene.input(Input::confirm);scene.input(Input::confirm);
             for(unsigned i=0;i<80;++i)scene.advance(0,false,false);
-            const auto has_marker=[&] {const auto& pixels=scene.frame().pixels;
-                return std::find(pixels.begin(),pixels.end(),0xffff5070u)!=pixels.end();};
-            scene.repaint();require_view(!has_marker(),"focus marker visible with Shift released");
-            scene.advance(0,true);require_view(has_marker(),"focus marker missing with Shift held");
+            const auto has_marker=[](FrontEnd& view) {
+                const auto p=view.main_state().player().position().current;
+                const auto shake=view.main_state().playfield_shift();
+                const int x=32+motion::floor_pixel(p.x)+shake.x,y=16+motion::floor_pixel(p.y)+shake.y;
+                const auto& pixels=view.frame().pixels;
+                return pixels[y*640+x]==0xffff2b6fu && pixels[y*640+x+2]==0xffffffffu &&
+                    pixels[y*640+x+4]==0xff0a0a18u && pixels[(y-4)*640+x]==0xff0a0a18u;
+            };
+            scene.repaint();require_view(!has_marker(scene),"focus marker visible with Shift released");
+            scene.advance(0,true);require_view(has_marker(scene),"focus marker missing with Shift held");
             write_bmp((out/"focus-hitbox.bmp").string(),scene.frame());
-            scene.advance(0,false);require_view(!has_marker(),"focus marker remained after Shift release");
+            scene.advance(0,false);require_view(!has_marker(scene),"focus marker remained after Shift release");
             reload.save_visual({true,menu::Hitboxes::all,menu::Display::windowed});
             FrontEnd all(background,numerals,labels,cursors,selection_background,portraits,&visual_assets);
             all.enable_configuration();all.enable_registration();
@@ -5367,9 +5619,7 @@ void run_title(
                 all.advance(0,false,false);
                 if(!all.main_state().contacts().empty() && i%8==0) {
                     all.repaint();
-                    const auto& pixels=all.frame().pixels;
-                    drew_hazard=cyan_count()>before+20 &&
-                        std::find(pixels.begin(),pixels.end(),0xffff5070u)!=pixels.end();
+                    drew_hazard=cyan_count()>before+20 && has_marker(all);
                 }
             }
             require_view(drew_hazard,"All mode did not draw visible cyan hazards and the player marker");
@@ -5812,18 +6062,38 @@ void run_title(
             require_view(scene.menu_state().screen()==menu::Screen::replay,"Replay list did not open");
         };
         { // Record and close the first frontend before opening the file again.
+            namespace cfg=th04::portable::configuration;
+            const auto dir=fs::path(assets.save_directory);
+            cfg::HostStore::commit_file(dir/"MIKO.CFG",cfg::save(cfg::Bytes(10),cfg::encode(menu::Options{}),true).file);
+            cfg::HostStore settings(dir);
+            auto visual=settings.visual();visual.enhanced_input=true;settings.save_visual(visual);
             FrontEnd scene(background,numerals,labels,cursors,selection_background,portraits,&assets);
+            scene.enable_configuration();
             scene.enable_registration();scene.enable_native_replay();
             for(unsigned i=0;i<3;++i)scene.input(menu::Input::confirm);
             std::int64_t now=0;
             constexpr auto period=host_window::period_ns;
+            host_window::Keyboard keyboard(0,host_window::Keyboard::available_cpu);
             for(unsigned i=0;i<73;++i) {
                 const auto logic=scene.sample_recording_tick(true);
                 const unsigned pace=i==12 ? 2 : 1;
                 // One planned double interval, one real overrun, and an
                 // offsetting long/short catch-up pair. Only the overrun counts.
                 now+=pace*period+(i==25 ? period : i==40 ? period/2 : i==41 ? -period/2 : 0);
-                key(scene,i<20 ? 0 : i<43 ? 8 : 0x20,1,i>=20 && i<43);
+                if(i>=16 && i<=18) {
+                    using K=host_window::HostKey;
+                    const auto x=scene.main_state().player().position().current.x;
+                    if(i==16 || i==17) {
+                        // A between-poll tap, then a tap spanning the tail reset.
+                        const auto up=i==16 ? now-3'000'000 : now+500'000;
+                        keyboard.key(K::left,true,up-4'000'000,scene.enhanced_keyboard_active());
+                        if(i==16)keyboard.key(K::left,false,up,true);
+                    } else keyboard.key(K::left,false,now-period+500'000,true);
+                    const auto in=host_window::input(keyboard.keys(),true);
+                    scene.advance_window(in.held,in.shift,keyboard.elapsed_source([&]{return now;}),{},false,keyboard,true);
+                    require_view(scene.main_state().player().position().current.x==x-(i==18 ? 0 : 64),
+                        "Enhanced short tap did not move the player exactly once");
+                } else key(scene,i<20 ? 0 : i<43 ? 8 : 0x20,1,i>=20 && i<43);
                 scene.record_host_logic(logic,now,pace);
             }
             for(unsigned i=0;i<14;++i) {
@@ -5847,6 +6117,9 @@ void run_title(
         require_view(files.size()==1 && files.front().filename()=="slot-11.rep","pause save did not use the chosen slot");
         const auto tape=native_replay::load(files.front());
         require_view(tape.steps.size()>=70 && tape.steps.size()<=74,"unexpected replay cut point");
+        require_view(tape.steps[16].held==0 && !tape.steps[16].polls.empty() &&
+            tape.steps[16].polls.front().value.actions==player::left,
+            "Replay did not record the gameplay input from the released key");
         require_view(tape.logic_timing && tape.logic_timing->scheduled_ns==tape.steps.size()*host_window::period_ns &&
             tape.logic_timing->elapsed_ns==tape.logic_timing->scheduled_ns+host_window::period_ns &&
             tape.logic_timing->slowdown_tenths()==14,"Replay logic timing counted intentional delay, catch-up, or pause");
@@ -5864,7 +6137,11 @@ void run_title(
         require_view(viewer.watching_replay(),"saved replay did not open");
         for(std::size_t i=0;i<tape.steps.size();++i) {
             require_view(viewer.watching_replay(),"replay exited before recorded end");
+            const bool check_tap=i>=16 && i<=18;
+            const auto x=check_tap ? viewer.main_state().player().position().current.x : 0;
             key(viewer,0);
+            if(check_tap)require_view(viewer.main_state().player().position().current.x==x-(i==18 ? 0 : 64),
+                "Original input mode did not replay Enhanced movement");
         }
         require_view(!viewer.watching_replay() && viewer.replay_status()=="Playback complete" &&
             viewer.menu_state().screen()==menu::Screen::replay && before==read_score(),

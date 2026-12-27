@@ -39,6 +39,10 @@ enum class OptionChoice : std::uint8_t {
     display,
     stage_intro,
     vsync,
+#ifdef _WIN32
+    smooth_motion,
+#endif
+    input_mode,
     reset,
     quit,
     count,
@@ -69,9 +73,12 @@ struct VisualOptions {
     bool show_graze=false;
     bool show_stage_intro=true;
     bool vsync=false;
+    bool smooth_motion=false;
+    bool enhanced_input=false;
     bool operator==(const VisualOptions& b) const {
         return more_info==b.more_info && hitboxes==b.hitboxes && display==b.display && show_graze==b.show_graze &&
-            show_stage_intro==b.show_stage_intro && vsync==b.vsync;
+            show_stage_intro==b.show_stage_intro && vsync==b.vsync && smooth_motion==b.smooth_motion &&
+            enhanced_input==b.enhanced_input;
     }
 };
 

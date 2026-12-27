@@ -12,6 +12,15 @@ int main(){try{
     s.wake();require(!s.due(late+period_ns) && s.due(late+2*period_ns),"resync cadence");
     require(!s.resync(late+100*period_ns,1) && s.total()==4,"resync without four steps");
     bool rejected=false;try{s.completed(0);}catch(const std::logic_error&){rejected=true;}require(rejected,"zero slowdown");
+    DisplaySchedule display;
+    require(!display.consume(0),"disabled display schedule admitted a draw");
+    display.reset(100,120);
+    require(display.consume(100) && display.next()==8'333'433 &&
+        !display.consume(8'333'432),"display deadline drifted");
+    require(display.consume(30'000'100) && display.next()==33'333'432 &&
+        !display.consume(30'000'100),"late display wake attempted to catch up");
+    display.reset(0,0);
+    require(!display.active() && !display.consume(0),"display schedule did not stop");
     LogicFps fps,normal;
     fps.sample(0,true,0);normal.sample(0,true,0);
     for(unsigned i=1;i<=57;++i) {
@@ -80,6 +89,34 @@ int main(){try{
     pulse.key(K::shot,true,0);pulse.key(K::shot,false,0);
     pulse.advance(573323);require(pulse.device().matrix()[5]==2,"between-poll make was lost");
     pulse.advance(1146240);require(!pulse.device().matrix()[5],"between-poll break was lost");
+    Keyboard enhanced(0,Keyboard::available_cpu);
+    enhanced.key(K::left,true,1'000'000,true);
+    enhanced.key(K::left,false,5'000'000,true);
+    enhanced.key(K::right,true,6'000'000,true);
+    enhanced.key(K::right,true,7'000'000,true); // OS key repeat.
+    enhanced.key(K::right,false,10'000'000,true);
+    require(enhanced.gameplay_input(true).actions==4 && enhanced.gameplay_input(true).actions==8 &&
+        enhanced.gameplay_input(true).actions==0,"Enhanced did not deliver each short direction once in order");
+    enhanced.key(K::up_left,true,21'000'000,true);
+    enhanced.key(K::shift,true,22'000'000,true);
+    enhanced.key(K::shot,true,23'000'000,true);
+    enhanced.key(K::shot,false,24'000'000,true);
+    enhanced.key(K::bomb,true,25'000'000,true);
+    enhanced.key(K::bomb,false,26'000'000,true);
+    const auto chord=enhanced.gameplay_input(true);
+    require(chord.actions==0x35 && chord.shift && enhanced.gameplay_input(true).actions==5,
+        "Enhanced confused held movement, Shift, Shot, or Bomb");
+    enhanced.key(K::up_left,false,27'000'000,true);
+    enhanced.key(K::down,true,28'000'000,true);
+    enhanced.key(K::down,false,29'000'000,true);
+    enhanced.focus(false,30'000'000);
+    enhanced.focus(true,31'000'000);
+    const auto refocused=enhanced.gameplay_input(true);
+    require(!refocused.actions && !refocused.shift,"Enhanced carried pending inputs across focus loss");
+    enhanced.key(K::left,true,32'000'000,true);
+    enhanced.key(K::left,false,33'000'000,true);
+    enhanced.clear_gameplay_presses();
+    require(!enhanced.gameplay_input(true).actions,"Enhanced did not discard cancelled gameplay presses");
     Keyboard returns(0,Keyboard::available_cpu);
     returns.key(K::keypad_enter,true,0);returns.key(K::enter,true,0);
     returns.key(K::keypad_enter,false,0);returns.advance(2000000);

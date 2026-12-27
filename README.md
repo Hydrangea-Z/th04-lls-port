@@ -29,6 +29,12 @@ On Windows, copy `th04-port64.exe` and `port64/Play.bat` into `run`, then run `P
 ./build/th04-port64 --hdi run/th04.hdi --font-bmp run/FREECG98.BMP --save-dir run/save-normal --title --audio --pmd-driver pmd86 --opna-rom run/ym2608_adpcm_rom.bin
 ```
 
+## In-game options
+
+- **Input Mode** defaults to **Original**, which uses PC-98 keyboard sampling. **Enhanced** buffers short keyboard presses for gameplay, including movement, Shot and Bomb. Hold Shift for focused movement. Replays use the input recorded by the game.
+- **Hitboxes** can show the player marker while focused or together with hazard outlines. The diamond marks the player's collision center.
+- **Smooth Motion** is an optional Windows setting that interpolates standard enemy bullets, player shots and items between game updates. The Windows GDI path also clears the black bars separately to avoid flashing the game viewport during a repaint.
+
 ## Source review
 
 - `port64/view.cpp` and `port64/host_window.*` handle rendering, presentation and host timing.

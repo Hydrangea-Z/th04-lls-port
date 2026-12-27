@@ -77,22 +77,28 @@ HostStore::HostStore(fs::path directory):path_(std::move(directory)/"MIKO.CFG") 
     if(language && std::getline(language,value) && value=="en" && language.peek()==std::char_traits<char>::eof())
         language_=menu::Language::english;
     std::ifstream visual(path_.parent_path()/"visual-options.txt");
-    unsigned info=0,boxes=0,display=0,graze=0,intro=1,vsync=0;
+    unsigned info=0,boxes=0,display=0,graze=0,intro=1,vsync=0,smooth_motion=0,enhanced_input=0;
     if(visual>>value>>info>>boxes>>display && info<=1 && boxes<=2 && display<=2) {
         const bool valid=value=="TH04VIS1" ||
             (value=="TH04VIS2" && bool(visual>>graze)) ||
             (value=="TH04VIS3" && bool(visual>>graze>>intro)) ||
-            (value=="TH04VIS4" && bool(visual>>graze>>intro>>vsync));
+            (value=="TH04VIS4" && bool(visual>>graze>>intro>>vsync)) ||
+            (value=="TH04VIS5" && bool(visual>>graze>>intro>>vsync>>smooth_motion)) ||
+            (value=="TH04VIS6" && bool(visual>>graze>>intro>>vsync>>smooth_motion>>enhanced_input));
         visual>>std::ws;
-        if(valid && visual.eof() && graze<=1 && intro<=1 && vsync<=1)
-            visual_={info!=0,menu::Hitboxes(boxes),menu::Display(display),graze!=0,intro!=0,vsync!=0};
+        if(valid && visual.eof() && graze<=1 && intro<=1 && vsync<=1 && smooth_motion<=1 && enhanced_input<=1)
+            visual_={info!=0,menu::Hitboxes(boxes),menu::Display(display),graze!=0,intro!=0,vsync!=0,smooth_motion!=0,enhanced_input!=0};
     }
 }
 void HostStore::save_visual(menu::VisualOptions options) {
     if(options==visual_)return;
-    const auto text="TH04VIS4 "+std::to_string(options.more_info)+" "+std::to_string(unsigned(options.hitboxes))+" "+
+    const auto version=options.enhanced_input ? "TH04VIS6 " : options.smooth_motion ? "TH04VIS5 " : "TH04VIS4 ";
+    auto text=std::string(version)+std::to_string(options.more_info)+" "+std::to_string(unsigned(options.hitboxes))+" "+
         std::to_string(unsigned(options.display))+" "+std::to_string(options.show_graze)+" "+std::to_string(options.show_stage_intro)+" "+
-        std::to_string(options.vsync)+"\n";
+        std::to_string(options.vsync);
+    if(options.smooth_motion || options.enhanced_input)text+=" "+std::to_string(options.smooth_motion);
+    if(options.enhanced_input)text+=" 1";
+    text+='\n';
     commit_file(path_.parent_path()/"visual-options.txt",Bytes(text.begin(),text.end()));
     visual_=options;
 }

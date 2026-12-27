@@ -88,6 +88,10 @@ public:
     std::uint16_t actions() const { return actions_; }
     bool shift() const { return shift_; }
     Snapshot snapshot() const { return {actions_,shift_}; }
+    void replace_actions(std::uint16_t mask,Snapshot value) {
+        actions_=std::uint16_t((actions_&~mask)|(value.actions&mask));
+        shift_=value.shift;
+    }
     // The real DEMO callback writes the input globals from its replay banks.
     // Keyboard polling never uses this explicit game-write entry.
     void replay_input(Snapshot value) { actions_=value.actions;shift_=value.shift; }

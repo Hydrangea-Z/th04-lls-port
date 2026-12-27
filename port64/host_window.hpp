@@ -3,6 +3,7 @@
 #include "pc98_input.hpp"
 #include "pc98_keyboard.hpp"
 #include <fstream>
+#include <deque>
 #include <string>
 
 namespace th04::portable::host_window {
@@ -39,6 +40,17 @@ public:
 private:
     std::int64_t next_;unsigned steps_=0;std::uint64_t total_=0;
 };
+// Monitor-paced presentation. Late wakes consume one deadline and skip
+// expired display intervals. Only Schedule admits simulation steps.
+class DisplaySchedule {
+public:
+    void reset(std::int64_t now,unsigned hz);
+    bool consume(std::int64_t now);
+    std::int64_t next() const {return next_;}
+    bool active() const {return period_!=0;}
+private:
+    std::int64_t period_=0,next_=0;
+};
 struct Keys {bool up=false,down=false,left=false,right=false,shot=false,
     enter=false,bomb=false,escape=false,quit=false,shift=false;
     bool up_left=false,up_right=false,down_left=false,down_right=false,space=false;
@@ -65,8 +77,10 @@ public:
     using KeySource=std::function<KeySample()>;
     Keyboard(std::int64_t epoch,Dispatch dispatch);
     static void available_cpu(pc98_keyboard::Device&,pc98_keyboard::Time);
-    void key(HostKey,bool down,std::int64_t now);
+    void key(HostKey,bool down,std::int64_t now,bool buffer_gameplay=false);
     void focus(bool focused,std::int64_t now);
+    pc98_input::Snapshot gameplay_input(bool focused);
+    void clear_gameplay_presses();
     Keys keys() const;
     void observe(const KeySample&);
     void advance(std::int64_t now);
@@ -79,7 +93,12 @@ private:
     std::int64_t last_ns_;pc98_keyboard::Time time_=0,next_tick_=pc98_keyboard::quanta_per_ms;
     unsigned remainder_=0;
     std::array<bool,unsigned(HostKey::count)> held_{};
+    std::array<std::uint64_t,unsigned(HostKey::count)> direction_order_{};
+    std::uint64_t last_direction_=0;
+    std::array<std::deque<std::uint8_t>,2> direction_presses_;
+    std::uint16_t button_presses_=0;
     bool focused_=true;
+    std::array<std::uint8_t,2> held_directions() const;
     void set_key(unsigned,bool);
 };
 
@@ -102,6 +121,7 @@ public:
         std::int64_t deadline,Input,bool focused,unsigned before,unsigned after,const Snapshot&);
     void input_poll(std::uint64_t sequence,std::int64_t begin,std::int64_t end,
         const pc98_input::Observation&,bool focused,const Snapshot&);
+    void interpolated_present(std::uint64_t sequence,double progress);
     void present(std::uint64_t sequence,std::int64_t begin,std::int64_t end,bool updated);
     void resync(std::int64_t now,std::int64_t discarded,unsigned slowdown);
     void finish(const Snapshot&);
